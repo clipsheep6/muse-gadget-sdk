@@ -113,16 +113,29 @@ static void codec_power(bool on)
     }
 }
 
+/* The speaker amp's enable, where the board switches it (audio_power). The
+ * ES8311 is created with pa_pin = GPIO_NUM_NC so its open/close never drives
+ * the amp; this hook owns the edges, timed by the anti-pop sequence. */
+static void amp_power(bool on)
+{
+    if (muse_board->audio_power) {
+        muse_board->audio_power(on);
+    }
+}
+
 /* A closed codec on a board-switched supply has no power. */
 static bool codecs_reachable(void)
 {
     return s_open || !muse_board->codec_power;
 }
 
+static int s_vol;   /* the last volume applied to the speaker: the power-off fade starts here */
+
 static void apply_volume(int volume)
 {
     if (s_spk && codecs_reachable()) {
         esp_codec_dev_set_out_vol(s_spk, volume);
+        s_vol = volume;
     }
 }
 
@@ -236,6 +249,12 @@ static esp_err_t open_codecs(void)
         return ESP_ERR_NO_MEM;
     }
     ESP_RETURN_ON_FALSE(esp_codec_dev_open(s_spk, &fs) == ESP_CODEC_DEV_OK, ESP_FAIL, TAG, "open speaker");
+    /* Anti-pop: mute and zero the volume at once, before the mic open, so the
+     * DAC's post-open DC transient stays off the speaker. The amp is held off
+     * here (the ES8311's pa_pin is GPIO_NUM_NC; the board's audio_power hook
+     * owns it); anti_pop_on_locked enables it only after the DAC settles. */
+    esp_codec_dev_set_out_mute(s_spk, true);
+    esp_codec_dev_set_out_vol(s_spk, 0);
     if (s_mic) {
         if (esp_codec_dev_open(s_mic, &fs) != ESP_CODEC_DEV_OK) {
             esp_codec_dev_close(s_spk);
@@ -250,6 +269,44 @@ static esp_err_t open_codecs(void)
     }
     s_short = false;
     return ESP_OK;
+}
+
+/* Anti-pop bring-up (the lock held, codecs open, the speaker muted at volume
+ * 0 by open_codecs): flush the TX DMA with silence, let the DAC's output DC
+ * settle, enable the amp, then ramp to the target and unmute. ~160 ms under
+ * the lock — power-on only, never on a read or write. */
+static void anti_pop_on_locked(int volume)
+{
+    /* 40 ms of zeros, more than the TX DMA holds (~30 ms). A stack buffer,
+     * not s_out_stereo: a writing task may hold samples there. */
+    int16_t zeros[64 * CHANNELS] = {0};
+    for (int n = 0; n < MUSE_AUDIO_RATE / 25; n += 64) {
+        esp_codec_dev_write(s_spk, zeros, sizeof(zeros));
+    }
+    vTaskDelay(pdMS_TO_TICKS(60));
+    amp_power(true);
+    for (int pct = 25; pct <= 100; pct += 25) {
+        apply_volume(volume * pct / 100);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    esp_codec_dev_set_out_mute(s_spk, false);
+    ESP_LOGI(TAG, "anti-pop on: muted open, 40 ms silence, 60 ms settle, amp, ramp to %d, unmute", volume);
+}
+
+/* Anti-pop teardown (the lock held, codecs open): fade to zero and mute
+ * before the amp goes off, then a beat before the caller closes the codecs,
+ * so the power-down transient never reaches the speaker either. */
+static void anti_pop_off_locked(void)
+{
+    int vol = s_vol;
+    for (int pct = 75; pct >= 0; pct -= 25) {
+        apply_volume(vol * pct / 100);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    esp_codec_dev_set_out_mute(s_spk, true);
+    amp_power(false);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_LOGI(TAG, "anti-pop off: ramp to 0, mute, amp off");
 }
 
 /* The device's own sounds' speech chain (muse_board_t.speaker_speech_chain; muse_audio_write's callers, all on
@@ -339,6 +396,8 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
         } else if (err != ESP_OK) {
             codec_power(false);
             return err;
+        } else {
+            anti_pop_on_locked(volume);
         }
         s_want_open = true;
     }
@@ -354,18 +413,20 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
     return ESP_OK;
 }
 
-/* Codecs closed: their supply up, open, the settings applied, the amp on;
- * or, if they won't open, the supply down again (open_codecs closes the
- * speaker if the mic fails, and the amp is still off). Call with the lock. */
+/* Codecs closed: their supply up, open (muted), the anti-pop bring-up, then
+ * the mic gain; or, if they won't open, the supply down again (open_codecs
+ * closes the speaker if the mic fails, and the amp is still off). Call with
+ * the lock. */
 static void open_locked(void)
 {
     codec_power(true);
+    /* Amp off before the open transient, whatever a previous edge left it at
+     * (the supply is up now, so an expander amp is reachable). anti_pop_on_locked
+     * enables it only after the DAC settles; at boot the board's init holds it off. */
+    amp_power(false);
     if (open_codecs() == ESP_OK) {
-        apply_volume(muse_settings_volume());
+        anti_pop_on_locked(muse_settings_volume());
         apply_mic_gain(muse_audio_mic_gain());
-        if (muse_board->audio_power) {
-            muse_board->audio_power(true);
-        }
     } else {
         codec_power(false);
     }
@@ -393,15 +454,14 @@ void muse_audio_power(bool on)
     esp_log_level_t lvl = esp_log_level_get("i2s_common");
     esp_log_level_set("i2s_common", ESP_LOG_NONE);
     /* The codecs' supply comes up before they open and goes once both have
-     * closed. The amp goes on once they're open and set, and off before they
-     * close, so it never passes on their power-up or power-down. If they
-     * won't open, the next wake (or read or write) tries again. */
+     * closed. The anti-pop helpers keep the speaker silent across both edges
+     * (open muted, silence, settle, amp, ramp up; fade, mute, amp off before
+     * close), so it never passes their power-up or power-down transients. If
+     * they won't open, the next wake (or read or write) tries again. */
     if (on) {
         open_locked();
     } else {
-        if (muse_board->audio_power) {
-            muse_board->audio_power(false);
-        }
+        anti_pop_off_locked();
         esp_codec_dev_close(s_spk);
         if (s_mic) {
             esp_codec_dev_close(s_mic);

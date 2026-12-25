@@ -18,6 +18,7 @@
 #if CONFIG_MUSE_UI_THEME
 #include "muse_board.h"
 #include "muse_settings.h"
+#include "muse_ui_scale.h"   /* the shared product palette: the base theme wears its accent */
 /* LVGL 9.6 is pinned by this SDK; as in the image decoder, use its private
  * object layout to replace only styles this module owns. User data, app
  * styles, local geometry, and input state remain untouched. */
@@ -97,7 +98,15 @@ bool muse_theme_lvgl_tick(void) {
 #if LV_USE_THEME_DEFAULT
     if(!s_applied || s_palette.light!=s_light) {
         lv_obj_t *screen=lv_screen_active();
-        lv_theme_t *theme=lv_theme_default_init(lv_display_get_default(),lv_theme_get_color_primary(screen),
+        /* The base theme wears the product accent as its primary, so widgets we
+         * do not bind individually (the reused upstream Network subpage, any
+         * unstyled tile) take our colour instead of LVGL's default blue. */
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        lv_color_t primary=lv_color_hex(MUSE_UI_COL_ACCENT);
+#else
+        lv_color_t primary=lv_theme_get_color_primary(screen);
+#endif
+        lv_theme_t *theme=lv_theme_default_init(lv_display_get_default(),primary,
             lv_theme_get_color_secondary(screen),!s_palette.light,lv_theme_get_font_normal(screen));
         lv_display_set_theme(lv_display_get_default(),theme);
     }

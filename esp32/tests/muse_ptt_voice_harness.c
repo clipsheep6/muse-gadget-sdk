@@ -241,6 +241,10 @@ uint32_t muse_state_set_caption_owned(const char *fmt,...) {
 static uint32_t hint_ms;
 void muse_state_set_hint(const char *text) { snprintf(caption,sizeof(caption),"%s",text); }
 void muse_state_set_hint_for(const char *text,uint32_t ms) { hint_ms=ms; muse_state_set_hint(text); }
+/* The feedback contract cues (muse_voice.c's A1 wiring): no-ops here — these
+ * scenarios exercise the voice loop's audio path, not the earcon engine. */
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
+void muse_feedback_service(void) {}
 void muse_state_poke(void) { ++pokes; poked_us=clock_us; }
 static int nudges;
 void muse_state_nudge(void) { nudges++; }

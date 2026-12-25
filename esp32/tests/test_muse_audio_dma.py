@@ -83,6 +83,7 @@ int esp_codec_dev_close(esp_codec_dev_handle_t h);
 int esp_codec_dev_read(esp_codec_dev_handle_t h, void *data, int len);
 int esp_codec_dev_write(esp_codec_dev_handle_t h, void *data, int len);
 int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t h, int vol);
+int esp_codec_dev_set_out_mute(esp_codec_dev_handle_t h, bool mute);
 int esp_codec_dev_set_in_gain(esp_codec_dev_handle_t h, float db);
 typedef int gpio_num_t;
 typedef int lv_align_t;
@@ -138,6 +139,7 @@ int esp_codec_dev_close(esp_codec_dev_handle_t h) { s_closes++; if (h == &s_dev_
 int esp_codec_dev_read(esp_codec_dev_handle_t h, void *d, int len) { assert(h == &s_dev_mic && s_mic_open); memset(d, 0, len); return 0; }
 int esp_codec_dev_write(esp_codec_dev_handle_t h, void *d, int len) { (void)d; (void)len; assert(h == &s_dev_spk && s_spk_open); return 0; }
 int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t h, int v) { (void)h; (void)v; return 0; }
+int esp_codec_dev_set_out_mute(esp_codec_dev_handle_t h, bool m) { (void)h; (void)m; return 0; }
 int esp_codec_dev_set_in_gain(esp_codec_dev_handle_t h, float db) { (void)h; (void)db; return 0; }
 int muse_settings_volume(void) { return 50; }
 bool muse_settings_speaker_on(void) { return true; }

@@ -22,7 +22,10 @@ Verified: ring backpressure never drops bytes (the producer waits for room),
 cancel unblocks a producer waiting on a full ring and stale bytes never reach
 the next request, the stream watchdog is progress-based (a slow but producing
 server outlives the stall window; a silent one fails), and a failed handshake
-fails the request. EDGE_STALL_MS is shortened at compile time so the watchdog
+fails the request. Connection reuse: several sentences ride one WSS client
+(one init, many turns), an idle drop reconnects on the next sentence, a prior
+turn's late bytes are generation-dropped, and cancel / session end close the
+retained socket. EDGE_STALL_MS is shortened at compile time so the watchdog
 cases run in seconds; the production default is 30 s.
 """
 import os
@@ -88,6 +91,7 @@ BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char *name, uint32_t sta
 WEBSOCKET_H = r"""
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 #include "freertos/FreeRTOS.h"
 typedef int esp_err_t;
 #define ESP_OK 0
@@ -133,6 +137,7 @@ esp_err_t esp_websocket_client_start(esp_websocket_client_handle_t w);
 int esp_websocket_client_send_text(esp_websocket_client_handle_t w, const char *data, int len, TickType_t wait);
 esp_err_t esp_websocket_client_close(esp_websocket_client_handle_t w, TickType_t wait);
 esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t w);
+bool esp_websocket_client_is_connected(esp_websocket_client_handle_t w);
 """
 
 HARNESS = r"""
@@ -215,26 +220,35 @@ noise_device_key_time_status_t noise_device_key_time_trusted_now(uint64_t *now) 
     *now = 1700000000;
     return NOISE_DEVICE_KEY_TIME_TRUSTED;
 }
-void muse_tts_drm_token(uint64_t unix_s, char *out) { (void)unix_s; strcpy(out, "test-token"); }
+bool muse_tts_drm_token(uint64_t unix_s, char *out) { (void)unix_s; strcpy(out, "test-token"); return true; }
 
 /* ---- The scripted websocket server (one thread per client, as the WS task) ---- */
 typedef struct {
     int audio_total;      /* MP3 payload bytes to deliver */
-    int chunk;            /* bytes per DATA event */
-    int delay_ms;         /* between chunks */
+    int chunk;            /* payload bytes per WS message */
+    int delay_ms;         /* between messages */
     int stall_ms;         /* a silent pause mid-stream (0: none) */
     int stall_after;      /* bytes delivered before the pause */
     int turn_end;         /* send Path:turn.end after the audio */
     int fail_handshake;   /* deliver ERROR with this status instead of CONNECTED */
     int pattern_base;     /* payload byte i is (base + i) & 0xff: stale bytes show */
+    int hdr;              /* binary header length hl (real Path:audio header; 0: none) */
+    int split;            /* >0: deliver each message in DATA chunks of this size
+                           * with advancing payload_offset (multi-chunk reassembly) */
+    int close_after;      /* deliver DISCONNECTED after this turn (idle drop) */
+    int late_bytes;       /* stale binary bytes sent after turn.end (old pattern) */
+    int late_delay_ms;    /* delay before the late bytes */
 } ws_script_t;
-static ws_script_t g_script;   /* set before start(); snapshotted by the server thread */
+static ws_script_t g_script;   /* set before each start(); snapshotted per turn */
+static int g_ws_inits;         /* clients created (reuse => 1 across turns) */
+static int g_ws_turns;         /* ssml turns served across all clients */
+static int g_ws_disconnects;   /* DISCONNECTED events delivered */
 
 struct fake_ws {
     ws_event_cb cb;
     void *arg;
     pthread_t thread;
-    int started, stop, sent_ssml;
+    int started, stop, sent_ssml, dead, turns;
     pthread_mutex_t m;
     pthread_cond_t c;
 };
@@ -243,54 +257,100 @@ static void deliver(struct fake_ws *w, int id, esp_websocket_event_data_t *d) {
 }
 static void *ws_server(void *p) {
     struct fake_ws *w = p;
-    ws_script_t s = g_script;
-    if (s.fail_handshake) {
+    ws_script_t s0 = g_script;
+    if (s0.fail_handshake) {
         esp_websocket_event_data_t d = {0};
-        d.error_handle.esp_ws_handshake_status_code = s.fail_handshake;
+        d.error_handle.esp_ws_handshake_status_code = s0.fail_handshake;
         deliver(w, WEBSOCKET_EVENT_ERROR, &d);
         return NULL;
     }
     deliver(w, WEBSOCKET_EVENT_CONNECTED, NULL);
-    pthread_mutex_lock(&w->m);
-    while (!w->sent_ssml && !w->stop) pthread_cond_wait(&w->c, &w->m);
-    pthread_mutex_unlock(&w->m);
-    int sent = 0, paused = 0;
-    uint8_t *frame = malloc((size_t)s.chunk + 2);
-    assert(frame);
-    while (sent < s.audio_total && !w->stop) {
-        if (s.stall_ms && !paused && sent >= s.stall_after) {
-            paused = 1;
-            for (int ms = 0; ms < s.stall_ms && !w->stop; ms += 10) usleep(10 * 1000);
-            if (w->stop) break;   /* the close interrupted the pause: nothing more goes */
+    for (;;) {   /* one connection serves sequential turns (Edge reuse) */
+        pthread_mutex_lock(&w->m);
+        while (!w->sent_ssml && !w->stop) pthread_cond_wait(&w->c, &w->m);
+        w->sent_ssml = 0;
+        pthread_mutex_unlock(&w->m);
+        if (w->stop) return NULL;
+        ws_script_t s = g_script;   /* this turn's script, set before start() */
+        w->turns++;
+        g_ws_turns++;
+        int sent = 0, paused = 0;
+        int hdr = s.hdr;
+        uint8_t *frame = malloc((size_t)s.chunk + 2 + hdr);
+        assert(frame);
+        while (sent < s.audio_total && !w->stop) {
+            if (s.stall_ms && !paused && sent >= s.stall_after) {
+                paused = 1;
+                for (int ms = 0; ms < s.stall_ms && !w->stop; ms += 10) usleep(10 * 1000);
+                if (w->stop) break;   /* the close interrupted the pause: nothing more goes */
+            }
+            int n = s.chunk < s.audio_total - sent ? s.chunk : s.audio_total - sent;
+            int msg_len = 2 + hdr + n;
+            frame[0] = (uint8_t)(hdr >> 8);
+            frame[1] = (uint8_t)(hdr & 0xff);   /* binary: 2-byte big-endian header length */
+            for (int i = 0; i < hdr; i++) frame[2 + i] = 0xAA;   /* the header bytes */
+            for (int i = 0; i < n; i++) frame[2 + hdr + i] = (uint8_t)(s.pattern_base + sent + i);
+            if (s.split > 0) {
+                int off = 0;
+                while (off < msg_len && !w->stop) {
+                    int piece = s.split < msg_len - off ? s.split : msg_len - off;
+                    esp_websocket_event_data_t d = {0};
+                    d.op_code = off == 0 ? 0x2 : 0x0;   /* first chunk binary, rest continuation */
+                    d.data_ptr = (const char *)(frame + off);
+                    d.data_len = piece;
+                    d.payload_len = msg_len;
+                    d.payload_offset = off;
+                    deliver(w, WEBSOCKET_EVENT_DATA, &d);
+                    off += piece;
+                }
+            } else {
+                esp_websocket_event_data_t d = {0};
+                d.op_code = 0x2;
+                d.data_ptr = (const char *)frame;
+                d.data_len = d.payload_len = msg_len;
+                deliver(w, WEBSOCKET_EVENT_DATA, &d);
+            }
+            sent += n;
+            if (s.delay_ms) usleep((useconds_t)s.delay_ms * 1000);
         }
-        int n = s.chunk < s.audio_total - sent ? s.chunk : s.audio_total - sent;
-        frame[0] = 0;
-        frame[1] = 0;   /* binary: 2-byte header length 0, then the MP3 payload */
-        for (int i = 0; i < n; i++) frame[2 + i] = (uint8_t)(s.pattern_base + sent + i);
-        esp_websocket_event_data_t d = {0};
-        d.op_code = 0x2;
-        d.data_ptr = (const char *)frame;
-        d.data_len = d.payload_len = n + 2;
-        deliver(w, WEBSOCKET_EVENT_DATA, &d);
-        sent += n;
-        if (s.delay_ms) usleep((useconds_t)s.delay_ms * 1000);
+        free(frame);
+        if (s.turn_end && !w->stop) {
+            const char *te = "Path:turn.end\r\n";
+            esp_websocket_event_data_t d = {0};
+            d.op_code = 0x1;
+            d.data_ptr = te;
+            d.data_len = d.payload_len = (int)strlen(te);
+            deliver(w, WEBSOCKET_EVENT_DATA, &d);
+        }
+        if (s.late_bytes && !w->stop) {   /* stale audio trailing this turn */
+            if (s.late_delay_ms) usleep((useconds_t)s.late_delay_ms * 1000);
+            if (!w->stop) {
+                uint8_t late[66];
+                int n = s.late_bytes < 64 ? s.late_bytes : 64;
+                late[0] = late[1] = 0;
+                for (int i = 0; i < n; i++) late[2 + i] = (uint8_t)(s.pattern_base + s.audio_total + i);
+                esp_websocket_event_data_t d = {0};
+                d.op_code = 0x2;
+                d.data_ptr = (const char *)late;
+                d.data_len = d.payload_len = 2 + n;
+                deliver(w, WEBSOCKET_EVENT_DATA, &d);
+            }
+        }
+        if (w->stop) return NULL;
+        if (s.close_after) {   /* the server drops the idle connection */
+            w->dead = 1;
+            g_ws_disconnects++;
+            deliver(w, WEBSOCKET_EVENT_DISCONNECTED, NULL);
+            return NULL;
+        }
     }
-    free(frame);
-    if (s.turn_end && !w->stop) {
-        const char *te = "Path:turn.end\r\n";
-        esp_websocket_event_data_t d = {0};
-        d.op_code = 0x1;
-        d.data_ptr = te;
-        d.data_len = d.payload_len = (int)strlen(te);
-        deliver(w, WEBSOCKET_EVENT_DATA, &d);
-    }
-    return NULL;
 }
 esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *cfg) {
     assert(cfg && cfg->uri);
     struct fake_ws *w = calloc(1, sizeof *w);
     pthread_mutex_init(&w->m, NULL);
     pthread_cond_init(&w->c, NULL);
+    g_ws_inits++;
     return w;
 }
 esp_err_t esp_websocket_register_events(esp_websocket_client_handle_t w, int32_t id, ws_event_cb cb, void *arg) {
@@ -305,6 +365,7 @@ esp_err_t esp_websocket_client_start(esp_websocket_client_handle_t w) {
 }
 int esp_websocket_client_send_text(esp_websocket_client_handle_t w, const char *data, int len, TickType_t wait) {
     (void)wait;
+    if (w->dead || w->stop) return -1;   /* a send on a dropped socket fails */
     if (strstr(data, "Path:ssml")) {
         pthread_mutex_lock(&w->m);
         w->sent_ssml = 1;
@@ -312,6 +373,9 @@ int esp_websocket_client_send_text(esp_websocket_client_handle_t w, const char *
         pthread_mutex_unlock(&w->m);
     }
     return len;
+}
+bool esp_websocket_client_is_connected(esp_websocket_client_handle_t w) {
+    return w && w->started && !w->stop && !w->dead;
 }
 esp_err_t esp_websocket_client_close(esp_websocket_client_handle_t w, TickType_t wait) {
     (void)wait;
@@ -428,6 +492,112 @@ static void handshake_failure(void) {
     p->cancel();
 }
 
+/* Multi-chunk reassembly (payload_offset > 0) with a real binary header
+ * (hl > 0): each message arrives in 64-byte DATA pieces, the header is
+ * stripped, and every payload byte arrives in order (A4 / E2). */
+static void multichunk_real_header(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 1024, .hdr = 10, .split = 64, .turn_end = 1};
+    assert(p->start("a reassembled reply"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    p->cancel();
+}
+
+/* An oversized message (payload_len > FRAME_CAP) fails the request loudly
+ * instead of silently dropping the frame and hanging (A4). */
+static void oversize_fails(void) {
+    g_script = (ws_script_t){.audio_total = 5000, .chunk = 5000, .turn_end = 1};
+    assert(p->start("too big"));
+    assert(drain_checked(0, 0, 10000) == MUSE_TTS_FAILED);
+    p->cancel();
+}
+
+/* The 4097-byte boundary delivered as 4096 + 1: the tail at offset 4096
+ * exceeds FRAME_CAP, so the request fails rather than stalling (A4). */
+static void oversize_boundary_fails(void) {
+    g_script = (ws_script_t){.audio_total = 4095, .chunk = 4095, .split = 4096, .turn_end = 1};
+    assert(p->start("boundary"));
+    assert(drain_checked(0, 0, 10000) == MUSE_TTS_FAILED);
+    p->cancel();
+}
+
+/* Three sentences of one reply ride a single WSS connection: one client init,
+ * three turns, every byte of each turn in order (the reuse win). */
+static void multi_turn_reuse(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1};
+    assert(p->start("first sentence"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    g_script = (ws_script_t){.audio_total = 8192, .chunk = 1024, .turn_end = 1, .pattern_base = 0x40};
+    assert(p->start("second sentence"));
+    assert(drain_checked(8192, 0x40, 10000) == MUSE_TTS_DONE);
+    g_script = (ws_script_t){.audio_total = 2048, .chunk = 256, .turn_end = 1, .pattern_base = 0x90};
+    assert(p->start("third sentence"));
+    assert(drain_checked(2048, 0x90, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 1);
+    assert(g_ws_turns == 3);
+    p->cancel();
+}
+
+/* The server drops the idle connection after a turn; the next sentence
+ * reconnects transparently and streams cleanly on the fresh socket. */
+static void reconnect_after_idle_drop(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1, .close_after = 1};
+    assert(p->start("before the drop"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    int idle_ms = 0;
+    while (!g_ws_disconnects && idle_ms < 5000) { usleep(10 * 1000); idle_ms += 10; }
+    assert(g_ws_disconnects == 1);
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1, .pattern_base = 0x60};
+    assert(p->start("after the drop"));
+    assert(drain_checked(4096, 0x60, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 2);
+    assert(g_ws_turns == 2);
+    p->cancel();
+}
+
+/* A previous turn's late audio trails its turn.end on the reused socket: the
+ * turn gate drops it in the gap before the next turn, so the next turn's bytes
+ * stay its own. */
+static void stale_turn_bytes_dropped(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1,
+                             .late_bytes = 32, .late_delay_ms = 100};
+    assert(p->start("turn with a late tail"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    usleep(200 * 1000);   /* the late tail lands after turn.end, before the next turn */
+    g_script = (ws_script_t){.audio_total = 8192, .chunk = 512, .turn_end = 1, .pattern_base = 0x70};
+    assert(p->start("clean turn"));
+    assert(drain_checked(8192, 0x70, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 1);
+    p->cancel();
+}
+
+/* Cancel at turn end closes the retained socket: the next reply reconnects
+ * rather than reusing it. */
+static void cancel_closes_retained(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1};
+    assert(p->start("a sentence"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 1);
+    p->cancel();
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1, .pattern_base = 0x30};
+    assert(p->start("next reply"));
+    assert(drain_checked(4096, 0x30, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 2);
+    p->cancel();
+}
+
+/* The session-end hook closes the retained socket; a later reply reconnects. */
+static void session_end_closes(void) {
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1};
+    assert(p->start("a sentence"));
+    assert(drain_checked(4096, 0, 10000) == MUSE_TTS_DONE);
+    muse_tts_edge_session_end();
+    g_script = (ws_script_t){.audio_total = 4096, .chunk = 512, .turn_end = 1, .pattern_base = 0x50};
+    assert(p->start("after session end"));
+    assert(drain_checked(4096, 0x50, 10000) == MUSE_TTS_DONE);
+    assert(g_ws_inits == 2);
+    p->cancel();
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     muse_tts_edge_init();
@@ -439,6 +609,14 @@ int main(int argc, char **argv) {
     case 2: slow_producer_survives(); break;
     case 3: silent_producer_fails(); break;
     case 4: handshake_failure(); break;
+    case 5: multichunk_real_header(); break;
+    case 6: oversize_fails(); break;
+    case 7: oversize_boundary_fails(); break;
+    case 8: multi_turn_reuse(); break;
+    case 9: reconnect_after_idle_drop(); break;
+    case 10: stale_turn_bytes_dropped(); break;
+    case 11: cancel_closes_retained(); break;
+    case 12: session_end_closes(); break;
     default: return 2;
     }
     return 0;
@@ -473,6 +651,15 @@ class EdgeWorker(unittest.TestCase):
             '#pragma once\n#include <stdint.h>\n'
             'typedef enum { NOISE_DEVICE_KEY_TIME_TRUSTED = 0 } noise_device_key_time_status_t;\n'
             'noise_device_key_time_status_t noise_device_key_time_trusted_now(uint64_t *now);\n')
+        # NVS overrides absent: nvs_open fails, the compiled defaults stay.
+        (stubs / 'nvs.h').write_text(
+            '#pragma once\n#include <stddef.h>\ntypedef int esp_err_t;\n'
+            'typedef unsigned int nvs_handle_t;\n#define NVS_READONLY 0\n#define NVS_READWRITE 1\n'
+            'static inline esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h) '
+            '{ (void)ns; (void)mode; (void)h; return -1; }\n'
+            'static inline void nvs_close(nvs_handle_t h) { (void)h; }\n'
+            'static inline esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) '
+            '{ (void)h; (void)key; (void)out; (void)len; return -1; }\n')
         (out / 'harness.c').write_text(HARNESS)
         cc = shlex.split(os.environ.get('CC', 'cc'))
         flags = ['-I', str(stubs), '-I', str(MUSE), '-pthread', '-DEDGE_STALL_MS=2000']
@@ -481,8 +668,12 @@ class EdgeWorker(unittest.TestCase):
             # the IDF handler signature, not a defect).
             [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Wno-unused-parameter', *flags,
              '-c', str(MUSE / 'muse_tts_edge.c'), '-o', str(out / 'edge.o')],
+            # The shared streaming core the worker delivers through.
             [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', *flags,
-             str(out / 'harness.c'), str(out / 'edge.o'), '-o', str(out / 'edge')],
+             '-c', str(MUSE / 'muse_tts_stream.c'), '-o', str(out / 'stream.o')],
+            [*cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', *flags,
+             str(out / 'harness.c'), str(out / 'edge.o'), str(out / 'stream.o'),
+             '-o', str(out / 'edge')],
         ]
         for command in commands:
             result = subprocess.run(command, capture_output=True, text=True)
@@ -508,6 +699,30 @@ class EdgeWorker(unittest.TestCase):
 
     def test_a_refused_handshake_fails_the_request(self):
         self.run_case(4)
+
+    def test_multichunk_reassembly_with_a_real_binary_header(self):
+        self.run_case(5)
+
+    def test_an_oversized_message_fails_loudly(self):
+        self.run_case(6)
+
+    def test_the_4097_byte_boundary_fails_loudly(self):
+        self.run_case(7)
+
+    def test_multiple_sentences_reuse_one_connection(self):
+        self.run_case(8)
+
+    def test_an_idle_drop_reconnects_on_the_next_sentence(self):
+        self.run_case(9)
+
+    def test_a_previous_turns_late_bytes_are_dropped(self):
+        self.run_case(10)
+
+    def test_cancel_closes_the_retained_connection(self):
+        self.run_case(11)
+
+    def test_session_end_closes_the_retained_connection(self):
+        self.run_case(12)
 
 
 if __name__ == '__main__':

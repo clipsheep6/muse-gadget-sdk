@@ -72,6 +72,10 @@ uint32_t muse_ui_notify_low_battery_owned(int pct, muse_battery_level_t level)
 }
 #endif
 
+/* The feedback contract's low-cell cue: a no-op here (the meter's own behavior
+ * is what these tests exercise). */
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
+
 static bool s_nap;   /* "nap 1": as if on battery (a bench nap) */
 void muse_input_request_low_battery_off(uint32_t caption)
 {

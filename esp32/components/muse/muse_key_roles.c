@@ -46,6 +46,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_ui.h"
+#include "muse_settings_product.h"
 #include "muse_wifi.h"
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
@@ -98,11 +99,20 @@ static role_state_t state_now(void)
     if (mode == MUSE_MODE_BOOT || mode == MUSE_MODE_ERROR || mode == MUSE_MODE_OFF) {
         return ST_OTHER;
     }
-    if (s_overlay_shown && s_overlay_shown()) {
-        return ST_SETTINGS;   /* control bar overlay (P1-T9): short press goes home */
-    }
-    if (!muse_ui_face_active()) {
-        return ST_SETTINGS;   /* settings, control bar, status: short press goes home */
+    /* One surface authority (muse_ui_surface): the overlays do not change the
+     * active tile, so the face flag alone misread settings as idle. */
+    switch (muse_ui_surface()) {
+    case MUSE_UI_PASSCODE:
+        return ST_OTHER;   /* the passcode owns the keys */
+    case MUSE_UI_SETTINGS:
+    case MUSE_UI_CONTROL:
+    case MUSE_UI_STATUS:
+    case MUSE_UI_MENU:
+        return ST_SETTINGS;
+    case MUSE_UI_PROVISIONING:
+    case MUSE_UI_FACE:
+    default:
+        break;   /* the pairing overlay is the unprovisioned idle face: the mode contract below owns it */
     }
     switch (mode) {
     case MUSE_MODE_LISTENING: return ST_LISTENING;
@@ -117,6 +127,28 @@ static bool unprovisioned(void)
     char ssid[MUSE_SSID_MAX + 1], pass[MUSE_PASS_MAX + 1];
     muse_settings_wifi(ssid, pass);
     return !ssid[0];
+}
+
+/* A settings-class overlay that owns the key gesture: the control bar or the
+ * product settings. The Status tile reads as ST_SETTINGS too but has no
+ * overlay to close, so it keeps the built-in path. */
+static void goto_page(const char *page);   /* defined below; the overlay close posts to it */
+static bool settings_overlay_shown(void)
+{
+    return (s_overlay_shown && s_overlay_shown()) || muse_settings_product_shown();
+}
+
+/* Close whichever settings-class overlay is up and return to the face. Posts
+ * to the LVGL task; safe from the input task. */
+static void close_overlay_to_face(void)
+{
+    if (s_overlay_shown && s_overlay_shown() && s_overlay_close) {
+        s_overlay_close();
+    }
+    if (muse_settings_product_shown()) {
+        muse_settings_product_close();
+    }
+    goto_page("face");
 }
 
 /* ---- dispatch actions (public APIs only; LVGL work on the LVGL task) ---- */
@@ -145,6 +177,18 @@ static void enter_provisioning(void)
 {
     ESP_LOGI(TAG, "provisioning: phone setup on");
     muse_ble_phone_setup(true);
+    /* On-screen confirmation, mirroring the built-in path: the user must see
+     * that setup opened and the name to pair with (UX review P2). A plain
+     * caption, not an owned one: the pairing overlay shows the name too, and
+     * an owned caption claimed the standby line and suppressed that overlay,
+     * leaking the unprovisioned main face (double name, avatar overlap). */
+    muse_ble_status_t b;
+    muse_ble_status(&b);
+    if (b.name[0]) {
+        muse_state_set_caption("Phone setup: %s", b.name);
+    } else {
+        muse_state_set_caption("Phone setup on");
+    }
 }
 
 static void toggle_provisioning(void)
@@ -152,6 +196,15 @@ static void toggle_provisioning(void)
     bool on = !muse_settings_ble_on();
     ESP_LOGI(TAG, "provisioning: phone setup %s", on ? "on" : "off");
     muse_ble_phone_setup(on);
+    muse_ble_status_t b;
+    muse_ble_status(&b);
+    if (on && b.name[0]) {
+        muse_state_set_caption("Phone setup: %s", b.name);
+    } else if (on) {
+        muse_state_set_caption("Phone setup on");
+    } else {
+        muse_state_set_hint("Phone setup off");
+    }
 }
 
 static void cancel_turn(const char *why)
@@ -319,15 +372,23 @@ static unsigned main_edges(unsigned ev, int64_t now)
                 }
                 break;
             case ST_IDLE:
-                if (s_single_key && unprovisioned()) {
-                    /* One key, no setup yet: the hold is provisioning, not talk. */
+            case ST_ASLEEP:
+                if (unprovisioned()) {
+                    /* No setup yet: a talk press never starts a turn on either
+                     * board (it failed with "Set up Muse first" + mic-ring flash
+                     * + buzz, UX review P1). The user stays on the setup face.
+                     * Single key: the hold is provisioning, a tap only wakes.
+                     * Multi-key (216): provisioning stays on the aux key. */
                     keep &= ~MUSE_BTN_TALK_PRESS;
                     s_main.consumed = true;
+                    if (s_main.press_state == ST_ASLEEP) {
+                        wake("key");   /* light sleep: wake now, don't wait for release */
+                    }
                 }
                 break;
             case ST_SETTINGS:
-                if (s_overlay_shown && s_overlay_shown()) {
-                    keep &= ~MUSE_BTN_TALK_PRESS;   /* the bar's exit click never reaches the voice loop */
+                if (settings_overlay_shown()) {
+                    keep &= ~MUSE_BTN_TALK_PRESS;   /* the overlay's press never reaches the voice loop */
                     s_main.consumed = true;
                 }
                 break;
@@ -350,13 +411,21 @@ static unsigned main_edges(unsigned ev, int64_t now)
             s_main.tap_pending = false;
         }
         if (s_main.consumed && s_main.press_state == ST_SETTINGS) {
-            keep |= MUSE_BTN_TALK_PRESS;   /* hold in the control bar: start talk, exit (SPEC §5.4) */
+            /* Hold in a settings-class overlay: close it to the face, and talk
+             * only when provisioned. An unprovisioned hold just returns to the
+             * pairing overlay, with no refused-talk buzz/ring (SPEC §5.4). */
+            close_overlay_to_face();
+            if (!unprovisioned()) {
+                keep |= MUSE_BTN_TALK_PRESS;
+            }
             s_main.consumed = false;
         }
     }
-    /* Single-key provisioning hold (AIDOL): 1.5 s while unprovisioned. */
+    /* Single-key provisioning hold (AIDOL): 1.5 s while unprovisioned (awake or
+     * just woken by this press). */
     if (s_main.down && s_main.consumed && s_single_key && !s_main.prov_fired &&
-        s_main.press_state == ST_IDLE && now - s_main.press_us >= AUX_LONG_MS * 1000) {
+        (s_main.press_state == ST_IDLE || s_main.press_state == ST_ASLEEP) &&
+        now - s_main.press_us >= AUX_LONG_MS * 1000) {
         s_main.prov_fired = true;
         enter_provisioning();
     }
@@ -367,11 +436,11 @@ static unsigned main_edges(unsigned ev, int64_t now)
             if (!s_main.hold_sent && !s_main.prov_fired && !s_main.double_second) {
                 if (s_main.press_state == ST_SPEAKING && s_main.paused) {
                     main_tap_start(now, ST_SPEAKING);   /* first click: window runs */
-                } else if (s_main.press_state == ST_IDLE && s_single_key && unprovisioned()) {
+                } else if ((s_main.press_state == ST_IDLE || s_main.press_state == ST_ASLEEP) &&
+                           s_single_key && unprovisioned()) {
                     wake("key");   /* a tap on the one key only wakes */
-                } else if (s_main.press_state == ST_SETTINGS && s_overlay_close) {
-                    s_overlay_close();   /* control bar short press: close it (P1-T9) */
-                    goto_page("face");   /* ...and back to standby (SPEC §5.4) */
+                } else if (s_main.press_state == ST_SETTINGS && settings_overlay_shown()) {
+                    close_overlay_to_face();   /* short press: close the overlay, back to standby (SPEC §5.4) */
                 }
             }
             s_main.consumed = false;
@@ -519,8 +588,8 @@ static unsigned aux_edges(unsigned ev, int64_t now)
         }
     }
     if (ev & MUSE_BTN_AUX_RELEASE) {
-        keep &= ~MUSE_BTN_AUX_RELEASE;
         if (s_aux.down) {
+            keep &= ~MUSE_BTN_AUX_RELEASE;   /* key roles owns this press: consume its release */
             if (s_aux.wake_on_release && !s_aux.fired) {
                 wake("boot");   /* screen-off short press: wake (FR-06) */
             } else if (!s_aux.fired && !s_aux.double_second && !s_aux.wake_on_release) {
@@ -529,6 +598,9 @@ static unsigned aux_edges(unsigned ev, int64_t now)
             }
             s_aux.down = false;
         }
+        /* else the press went to the built-in (a pairing confirm): let its release
+         * through. Swallowing it after the state changed mid-press left the
+         * built-in holding a phantom press into a 1.5 s power-off (UX review C1). */
     }
     return keep;
 }
@@ -541,6 +613,7 @@ static unsigned power_edges(unsigned ev)
         muse_mode_t mode = muse_state_mode(NULL);
         if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING) {
             cancel_turn("PWR exit talk");
+            muse_input_end_call();   /* a Mode A realtime call hangs up too (T1); no-op otherwise */
         }
     }
     /* Hardware long-press off is the PMU's own; software never powers off or

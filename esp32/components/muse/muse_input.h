@@ -111,12 +111,33 @@ esp_err_t muse_input_safe_console_start(void);
 /* SAFE's console passes what it doesn't take itself to hook (the words that
  * reach no Muse feature). */
 void muse_input_set_safe_console_hook(bool (*hook)(const char *line));
+/* The deep-sleep tier's veto (muse_deepsleep.h): true while something main
+ * owns must not be cut by a deep sleep (an OTA in progress). Set before
+ * muse_input_start(). NULL: no veto. Only with CONFIG_MUSE_DEEP_SLEEP_AFTER_S. */
+#if CONFIG_MUSE_DEEP_SLEEP_AFTER_S > 0
+void muse_input_set_sleep_veto(bool (*veto)(void));
+#endif
 /* The same from another task (the Nordic UART's !IN): queued and run on the
  * input task, never on the caller's. False: too long, or the queue is full. */
 bool muse_input_console_post(const char *line);
 /* From any task: the screen on now (and its idle timer reset), as a press
  * would, for something the user must see (a Live call's subtitles). */
 void muse_input_wake(const char *why);
+
+/* Cover-the-screen screen-off (216 palm cover, AIDOL still contact): the board's
+ * touch read detected a sustained cover (muse_cover.h) and asks the input task to
+ * sleep. The input task re-checks the guards (awake, idle face, no turn/call, no
+ * overlay, not provisioning/pairing/passcode) and runs set_asleep(true, "cover"),
+ * the same path as the timeout and ">nap". Any task; a no-op on other boards. */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216 || CONFIG_MUSE_BOARD_AIDOL_P4
+void muse_input_cover_off(void);
+#else
+static inline void muse_input_cover_off(void) {}
+#endif
+
+/* Hang up a Mode A realtime call (PWR "exit talk", UX review T1). No-op when not
+ * in a call, so a caller may invoke it alongside a chat-turn cancel. Any task. */
+void muse_input_end_call(void);
 
 /* Asks for a hands-free call now (MUSE_PTT_CALL of the current epoch: a device's own wake word, say), from any task,
  * and wakes the screen and a resting voice task for it. False, asking nothing, in a build without live calls, if the

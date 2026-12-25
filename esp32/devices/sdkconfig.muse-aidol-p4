@@ -23,6 +23,13 @@ CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_100=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
 CONFIG_SPIRAM=y
+# rev<3 CPLL steps are 360/180/90: with 200M PSRAM every lower CPU step falls
+# below the PSRAM AXI floor, forcing the MSPI low-speed mode whose runtime
+# re-tune faults on this silicon. 80M+DFS (floor 90M, no mode change) was
+# tried 2026-12-25: stable in a 90s capture but hard-hung in the field on a
+# later up-switch - ANY runtime mspi re-tune is unreliable on rev<3, even
+# high->high. Keep 200M full clock until an IDF MSPI fix; muse_input.c
+# self-gates DFS off at 200M (P4_DFS_MIN_MHZ).
 CONFIG_SPIRAM_SPEED_200M=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=n
 CONFIG_HOMEHUB_BUTTON_GPIO=47
@@ -39,8 +46,47 @@ CONFIG_BT_CONTROLLER_DISABLED=y
 CONFIG_BT_NIMBLE_TRANSPORT_UART=n
 CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
 CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
-CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# Code executes from flash, not PSRAM. Light sleep gates the PSRAM clocks, so
+# waking into PSRAM-resident code faults (the CPU jumps to 0): XIP-from-PSRAM
+# and PM light sleep cannot coexist here. Flash stays powered in light sleep
+# (ESP_LDO_RESERVE_SPI_NOR_FLASH), so flash-XIP wakes cleanly. PSRAM still holds
+# data and task stacks.
+# CONFIG_SPIRAM_XIP_FROM_PSRAM is not set
+# CONFIG_SPIRAM_FETCH_INSTRUCTIONS is not set
+# CONFIG_SPIRAM_RODATA is not set
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Idle screen-off is a real light sleep (board_aidol_p4.c display_pause +
+# wait_buttons, muse_input.c update_power): the CPU drops to the crystal clock
+# and naps between button waits, so the cell no longer drains to the 3.3 V
+# low-battery deep-sleep dead end and the mode key (GPIO47) wakes with one tap.
+# The DSI chain is torn down before sleep and rebuilt on wake (no P4 DSI PHY
+# light-sleep retention is verified). Wi-Fi/BT live on the C6 over SDIO, so
+# there is no P4 radio modem-sleep knob here; muse_wifi_nap disassociates after
+# its idle window.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+# Headroom for the deep DFS/PSRAM speed-re-tune call chain that runs in the IDLE
+# task (the default 1536 is tight). Not a fix for the P4 crystal-clock wake fault.
+CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=3072
+# CPU power-down in light sleep is unavailable on this rev<3 silicon
+# (ESP32P4_SELECTS_REV_LESS_V3) and would cost retention RAM; DFS + clock-gated
+# light sleep is the safe subset.
+# CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP is not set
+# CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP is not set
+# Keep PSRAM fully powered/active through light sleep. The AP-HEX 200 MHz part's
+# half-sleep entry/exit (16->8-line switch + MR4 refresh rewrite + 0xF0 command)
+# was ruled out as the ~2 s reset trigger: disabling it changed the fault
+# signature but did not stop the reset (the reset was XIP-from-PSRAM across
+# light sleep). Kept off: this board runs no light sleep at all (P4 has no
+# GPIO key wake from light sleep), so half-sleep retention has no user here.
+# CONFIG_PM_SLP_SPIRAM_HALFSLEEP_ENABLED is not set
+# Keep output pads (backlight, panel reset, PA, motor) at their driven levels
+# in light sleep instead of isolating them all; the mode key has a pull-up.
+# CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND is not set
+# Battery meter sleep accounting and the ">power" lock profile (muse_battery).
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+CONFIG_PM_PROFILING=y
 CONFIG_MUSE_TTS_EDGE=y
 CONFIG_MUSE_REALTIME_VOICE=y
 CONFIG_MUSE_KEY_ROLES=y
@@ -64,9 +110,29 @@ CONFIG_MUSE_UI_LANG_ZH=y
 # CONFIG_MUSE_AVATAR_FILE_MOTION is not set
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_aidol_p4.csv"
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
-# Internal-RAM levers (216-validated): long-lived app task stacks and setup
-# task stacks in PSRAM. Safe here: XIP-from-PSRAM keeps the cache on during
-# flash/NVS writes; power-off runs on the internal-stack input task.
-CONFIG_MUSE_STACKS_IN_PSRAM=y
-CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+# Task stacks stay in internal RAM: with code executing from flash (no XIP),
+# the cache is disabled during flash/NVS writes, so a PSRAM stack would be
+# inaccessible mid-write. Internal stacks keep those writes safe.
+# CONFIG_MUSE_STACKS_IN_PSRAM is not set
+# CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM is not set
 CONFIG_MUSE_216_AEC_FRONTEND=y
+
+# LVGL widgets the product UI never creates (chart/dropdown/roller/calendar/
+# menu/spinbox/led/tabview/win/span/list). lv_theme_default pulls in every
+# enabled widget class, so disabling the unused ones drops ~29 KB of flash.
+# keyboard/textarea/buttonmatrix/tileview/slider/switch/bar/arc/line stay on.
+# CONFIG_LV_USE_CHART is not set
+# CONFIG_LV_USE_DROPDOWN is not set
+# CONFIG_LV_USE_ROLLER is not set
+# CONFIG_LV_USE_CALENDAR is not set
+# CONFIG_LV_USE_MENU is not set
+# CONFIG_LV_USE_SPINBOX is not set
+# CONFIG_LV_USE_LED is not set
+# CONFIG_LV_USE_TABVIEW is not set
+# CONFIG_LV_USE_WIN is not set
+# CONFIG_LV_USE_SPAN is not set
+# CONFIG_LV_USE_LIST is not set
+
+# R5 render measurement (temporary): FPS + CPU% overlay
+CONFIG_LV_USE_SYSMON=y
+CONFIG_LV_USE_PERF_MONITOR=y

@@ -591,6 +591,22 @@ menu "Muse"
             Optional camera support is not required and unsupported matrix
             features are explicitly skipped. Never enable in a release profile.
 
+    config MUSE_DEEP_SLEEP_AFTER_S
+        int "Deep sleep after this many seconds of continuous low-power rest (0: never)"
+        range 0 86400
+        default 600
+        help
+            On battery, once the display has been paused and Wi-Fi napping
+            continuously for this long, a board with a deep_sleep hook
+            (muse_board_t) turns everything but its wake keys and its power
+            chip off and deep sleeps; a wake key boots the gadget fresh.
+            Pairing and settings live in flash, and PSRAM holds only what a
+            boot rebuilds, so nothing is lost; the wake takes a boot's time.
+            The light-sleep tier is unchanged, and a USB host, phone setup,
+            pairing, a turn or an update in progress each veto the tier.
+            0 keeps light sleep as the deepest tier. Boards without the hook
+            ignore this.
+
     config MUSE_WATCHER_CAMERA
         bool "SenseCAP Watcher camera capture and live preview"
         depends on MUSE_BOARD_SENSECAP_WATCHER && SPIRAM

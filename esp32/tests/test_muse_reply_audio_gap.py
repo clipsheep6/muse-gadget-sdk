@@ -39,6 +39,7 @@ class ReplyAudioGap(unittest.TestCase):
 #include <string.h>
 #include "muse_chat.h"
 #include "muse_state.h"
+#include "muse_feedback.h"
 #undef strlcpy
 #define strlcpy test_strlcpy
 #define MUSE_AUDIO_CHUNK 320
@@ -119,6 +120,10 @@ static void muse_replay_record(const int16_t *pcm, size_t frames) { (void)pcm; (
 static void muse_replay_end(void) {}
 static bool muse_replay_paused(void) { return false; }
 static bool muse_replay_stopping(void) { return false; }
+/* The feedback contract cues (A1): no-ops here; the reply loop's audio path is
+ * what these scenarios exercise. */
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
+void muse_feedback_service(void) {}
 static void muse_audio_write(const int16_t *buf,size_t n) {
     (void)buf; (void)n;
     if (step!=1 && step!=4) silence_writes++;

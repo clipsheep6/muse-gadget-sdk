@@ -34,7 +34,6 @@
 #define BSP_I2S_LCLK I2S_WS
 #define BSP_I2S_DOUT I2S_DOUT
 #define BSP_I2S_DSIN I2S_DIN
-#define BSP_POWER_AMP_IO PA_EN
 #define CODEC_PORT I2C_NUM_1
 #define CODEC_BUS() aidol_codec_bus()
 #else
@@ -42,6 +41,7 @@
 #define CODEC_PORT I2C_NUM_0
 #define CODEC_BUS() bsp_i2c_get_handle()
 #endif
+#include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "driver/i2s_tdm.h"
 #include "esp_check.h"
@@ -222,8 +222,11 @@ esp_err_t s3_216_afe_init(esp_codec_dev_handle_t *spk)
     ESP_GOTO_ON_ERROR(i2s_channel_enable(s_tx), fail, TAG, "i2s tx on");
     ESP_GOTO_ON_ERROR(i2s_channel_enable(s_rx), fail, TAG, "i2s rx on");
 
-    /* Speaker: ES8311 DAC + PA (GPIO46), MCLK-fed. Returned to muse_audio,
-     * which opens it at 16 kHz stereo. */
+    /* Speaker: ES8311 DAC, MCLK-fed. pa_pin = GPIO_NUM_NC: the driver must not
+     * drive the PA on open/close — its enable would pass the DAC's post-open DC
+     * transient straight to the speaker (the power-on pop). The board's
+     * audio_power hook owns the amp, timed by muse_audio's anti-pop sequence.
+     * Returned to muse_audio, which opens it at 16 kHz stereo. */
     spk_data = audio_codec_new_i2s_data(&(audio_codec_i2s_cfg_t){
         .port = I2S_NUM_0, .rx_handle = NULL, .tx_handle = s_tx });
     ESP_GOTO_ON_FALSE(spk_data, ESP_ERR_NO_MEM, fail, TAG, "spk data if");
@@ -235,7 +238,7 @@ esp_err_t s3_216_afe_init(esp_codec_dev_handle_t *spk)
         .ctrl_if = spk_ctrl,
         .gpio_if = spk_gpio,
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = BSP_POWER_AMP_IO,
+        .pa_pin = GPIO_NUM_NC,
         .use_mclk = true,
     });
     ESP_GOTO_ON_FALSE(spk_codec, ESP_FAIL, fail, TAG, "ES8311 not responding");

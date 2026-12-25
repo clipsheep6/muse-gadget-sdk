@@ -29,7 +29,8 @@ static const char *TAG = "pcf85063";
 
 #define PCF85063_ADDR 0x51
 
-#define REG_CONTROL1 0x00   /* bit5: 12-hour mode; bit6: oscillator cap select */
+#define REG_CONTROL1 0x00   /* A layout: bit6 STOP, bit5 SR, bit3 12_24, bits[1:0] CAP_SEL */
+#define CTRL1_STOP   0x40
 #define REG_SECONDS  0x04   /* bit7 = OS (oscillator stopped) */
 #define REG_MINUTES  0x05
 #define REG_HOURS    0x06
@@ -137,5 +138,23 @@ esp_err_t pcf85063_write_time(int64_t unix_ms)
         bcd((uint8_t)(tm.tm_mon + 1)),
         bcd((uint8_t)(tm.tm_year - 100)),
     };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), 50);
+    /* Datasheet time-set procedure: STOP freezes the counters so a carry
+     * can't land mid-burst (a write at xx:59:59.x latching an inconsistent
+     * time); clearing it restarts them from the written time. */
+    uint8_t ctl;
+    uint8_t reg = REG_CONTROL1;
+    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, &ctl, 1, 50);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const uint8_t stop[2] = { REG_CONTROL1, (uint8_t)(ctl | CTRL1_STOP) };
+    err = i2c_master_transmit(s_dev, stop, sizeof(stop), 50);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = i2c_master_transmit(s_dev, buf, sizeof(buf), 50);
+    /* Always restart, even if the burst failed: never leave the RTC stopped. */
+    const uint8_t run[2] = { REG_CONTROL1, (uint8_t)(ctl & ~CTRL1_STOP) };
+    esp_err_t err2 = i2c_master_transmit(s_dev, run, sizeof(run), 50);
+    return err != ESP_OK ? err : err2;
 }

@@ -403,6 +403,8 @@ static void store_pairing_username_unlocked(const char *u) {
 static void setup_stage_set(const char *s) { (void)s; }
 static void ui_set_status(const char *s) { (void)s; }
 static void led_status_set_state(int s) { (void)s; }
+#include "muse_feedback.h"
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
 static bool changed_while_held;
 static void mg_glue_setup_changed(void) { setup_changes++; changed_while_held = tokens_held; }
 static void ble_server_send_pairing_status(const char *s, uint32_t g) { assert(g != 0); record(s); }
@@ -1588,6 +1590,8 @@ static void ui_set_status(const char *s) { snprintf(ui, sizeof(ui), "%s", s); }
 typedef enum { LED_STATE_PAIRING_CONFIRM_REQUIRED = 1 } led_state_t;
 static int led;
 static void led_status_set_state(led_state_t s) { led = s; }
+#include "muse_feedback.h"
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
 static bool app_setup_mode(void) { return setup_mode; }
 static void factory_test_on_button_press(void) {}
 #define pdMS_TO_TICKS(ms) (ms)
@@ -1956,6 +1960,8 @@ static void setup_stage_set(const char *s) { s_setup_stage = s; }
 static void ui_set_status(const char *s) { snprintf(status, sizeof(status), "%s", s); }
 static void ui_set_ble(const char *s) { snprintf(ble, sizeof(ble), "%s", s); }
 static void led_status_set_state(led_state_t s) { led = s; }
+#include "muse_feedback.h"
+void muse_feedback_emit(muse_feedback_event_t ev) { (void)ev; }
 static void ble_coex_set_active(bool on) { (void)on; }
 static void ble_server_begin_advertising(void) { advertising++; }
 static bool noise_ctrl_is_connected(void) { return vm_up; }

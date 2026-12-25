@@ -20,6 +20,15 @@
 #include <stddef.h>
 #include <string.h>
 
+/* ESP-IDF placement attributes are no-ops on the host: there is no PSRAM/IRAM
+ * split, so statics marked for external RAM stay in the host's single RAM. */
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+
 /* ESP-IDF provides these, but some host C libraries do not. */
 #ifndef strlcpy
 static inline size_t muse_test_strlcpy(char *dst, const char *src, size_t cap)

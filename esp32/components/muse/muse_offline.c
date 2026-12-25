@@ -242,6 +242,30 @@ static void unlink_note(uint32_t id)
     unlink(path);
 }
 
+/* Updates a committed note's epoch/tries in place. The PCM and its CRC are
+ * untouched, and littlefs commits a file update atomically, so no .tmp pass
+ * is needed. Outside the index lock, like every file write here. */
+static void update_note_head(uint32_t id, int64_t epoch_s, int tries)
+{
+    char path[NAME_CAP];
+    note_path(path, sizeof(path), id, false);
+    FILE *f = fopen(path, "r+b");
+    if (!f) {
+        return;
+    }
+    note_head_t head;
+    bool ok = fread(&head, sizeof(head), 1, f) == 1
+              && head.magic == NOTE_MAGIC && head.version == NOTE_VERSION;
+    if (ok) {
+        head.epoch_s = epoch_s;
+        head.tries = tries;
+        ok = fseek(f, 0, SEEK_SET) == 0
+             && fwrite(&head, sizeof(head), 1, f) == 1
+             && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    }
+    fclose(f);
+}
+
 /* Validates one committed note file into d (restored). False: damaged —
  * the caller unlinks it. Streams the CRC: never a whole note in RAM here. */
 static bool read_note_head(const char *path, desc_t *d, uint32_t id)
@@ -549,16 +573,31 @@ void muse_offline_service(void)
     int keep_days = muse_settings_product_retention_days();
     int64_t keep_s = (int64_t)keep_days * 86400;
     uint32_t expired[DESC_MAX];
-    int n = 0;
+    struct stamp_t { uint32_t id; int tries; } stamped[DESC_MAX];
+    int n = 0, n_stamp = 0;
     lock();
     for (int i = 0; i < DESC_MAX; i++) {
         desc_t *d = &s_desc[i];
-        if (d->id && !d->sending && d->epoch_s && wall - d->epoch_s > keep_s) {
+        if (!d->id || d->sending) {
+            continue;
+        }
+        if (!d->epoch_s) {
+            /* Enqueued before a valid clock: retention runs from the first
+             * valid time, and the stamp survives the next boot. */
+            d->epoch_s = wall;
+            if (!d->ram_only) {
+                stamped[n_stamp++] = (struct stamp_t){d->id, d->tries};
+            }
+        }
+        if (wall - d->epoch_s > keep_s) {
             expired[n++] = d->id;
             memset(d, 0, sizeof(*d));
         }
     }
     unlock();
+    for (int i = 0; i < n_stamp; i++) {
+        update_note_head(stamped[i].id, wall, stamped[i].tries);
+    }
     for (int i = 0; i < n; i++) {
         unlink_note(expired[i]);
     }
@@ -587,19 +626,18 @@ bool muse_offline_restored_waiting(void)
 bool muse_offline_restored_due(void)
 {
     bool ready = muse_chat_ready();
+    lock();   /* s_restored_next_us is int64: a 32-bit read outside the lock can tear */
     if (ready && !s_restored_was_ready) {
         s_restored_next_us = 0;   /* coming within reach starts the backoff over */
     }
     s_restored_was_ready = ready;
-    if (!ready || esp_timer_get_time() < s_restored_next_us) {
-        return false;
-    }
-    lock();
     bool any = false;
-    for (int i = 0; i < DESC_MAX; i++) {
-        if (s_desc[i].id && s_desc[i].restored && !s_desc[i].sending) {
-            any = true;
-            break;
+    if (ready && esp_timer_get_time() >= s_restored_next_us) {
+        for (int i = 0; i < DESC_MAX; i++) {
+            if (s_desc[i].id && s_desc[i].restored && !s_desc[i].sending) {
+                any = true;
+                break;
+            }
         }
     }
     unlock();
@@ -666,14 +704,23 @@ void muse_offline_restored_result(uint32_t id, muse_chat_fail_t why)
         return;
     }
     if (why == MUSE_CHAT_FAIL_RETRY) {
+        int tries = 0;
+        int64_t epoch = 0;
+        bool persist = false;
         lock();
         desc_t *d = desc_find(id);
         if (d) {
             d->sending = false;
             d->tries++;
+            tries = d->tries;
+            epoch = d->epoch_s;
+            persist = !d->ram_only;
             s_restored_next_us = esp_timer_get_time() + muse_resend_delay_us(d->tries);
         }
         unlock();
+        if (persist) {
+            update_note_head(id, epoch, tries);   /* the retry count survives a reboot */
+        }
         return;
     }
     /* Refused, or went up whole unacknowledged: dropped, never sent blindly

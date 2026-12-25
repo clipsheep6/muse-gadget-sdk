@@ -22,7 +22,18 @@
 #include <string.h>
 #include <strings.h>
 
+#include "esp_heap_caps.h"
+
 // Nothing here logs: a URL's query can carry a signed token.
+
+// URL strings are CPU-only scratch, never DMA: prefer PSRAM so a redirect
+// burst leaves the internal DMA heap free (the 216's binding constraint),
+// falling back to internal on boards without PSRAM. Every buffer here is
+// freed before the body transfer, so none is touched in a flash-write
+// (cache-off) window.
+static void *url_alloc(size_t n) {
+    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+}
 
 static bool is_alpha(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
@@ -177,7 +188,7 @@ char *https_redirect_resolve(const char *base, const char *location) {
     size_t auth_len = b.auth_len, query_len = b.query_len;
     bool has_query = b.has_query;
     size_t merged_cap = b.path_len + r.path_len + 2;
-    char *merged = malloc(merged_cap), *path = malloc(merged_cap);
+    char *merged = url_alloc(merged_cap), *path = url_alloc(merged_cap);
     char *resolved = NULL;
     if (!merged || !path) goto done;
     size_t path_len;
@@ -211,7 +222,7 @@ char *https_redirect_resolve(const char *base, const char *location) {
     if (!authority_ok(auth, auth_len)) goto done;
     size_t len = 8 + auth_len + path_len + (has_query ? 1 + query_len : 0);
     if (len > HTTPS_REDIRECT_MAX_URL) goto done;
-    resolved = malloc(len + 1);
+    resolved = url_alloc(len + 1);
     if (!resolved) goto done;
     char *p = append(resolved, "https://", 8);
     p = append(p, auth, auth_len);
@@ -252,7 +263,11 @@ void https_open_on_header(https_open_t *o, const char *key, const char *value) {
     }
     size_t n = value ? strlen(value) : 0;
     while (n && (value[n - 1] == ' ' || value[n - 1] == '\t')) n--;   // trailing whitespace isn't the field's
-    o->location = value && n <= HTTPS_REDIRECT_MAX_URL ? strndup(value, n) : NULL;
+    o->location = NULL;
+    if (value && n <= HTTPS_REDIRECT_MAX_URL && (o->location = url_alloc(n + 1)) != NULL) {
+        memcpy(o->location, value, n);
+        o->location[n] = '\0';
+    }
     o->location_refused = !o->location;
 }
 
@@ -290,11 +305,13 @@ static void forget_location(https_open_t *o) {
 https_open_result_t https_open(https_open_t *o, int *status, esp_err_t *err) {
     *err = ESP_OK;
     *status = 0;
-    char *current = strdup(o->url);
+    size_t url_len = strlen(o->url);
+    char *current = url_alloc(url_len + 1);
     if (!current) {
         *err = ESP_ERR_NO_MEM;
         return HTTPS_OPEN_FAILED;
     }
+    memcpy(current, o->url, url_len + 1);
     https_open_result_t result;
     for (int hops = 0;; hops++) {
         forget_location(o);   // each response's own

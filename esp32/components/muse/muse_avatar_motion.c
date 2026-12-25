@@ -68,6 +68,12 @@ static bool s_bound;
 static unsigned s_epoch=1;
 static frame_t *s_frame;
 static atomic_bool s_enabled=true,s_running,s_failed,s_installing;
+/* The worker task is created once and kept: its 6 KB MUSE_SIMD_CAPS stack stays
+ * allocated across idle-stops instead of cycling alloc/free (a recurring
+ * contiguous internal-DMA request that interleaves with long-lived blocks).
+ * Idle, it blocks on a notification — no CPU, as a deleted task. Only the UI
+ * task ticks, so the handle needs no lock. */
+static TaskHandle_t s_worker_task;
 static atomic_uint s_yields;
 static atomic_size_t s_held;   /* what the worker holds that a yield frees: pack, scratch, decoder */
 static atomic_size_t s_pending;   /* a frame made and waiting for its time, not yet on show */
@@ -225,6 +231,22 @@ bool muse_avatar_motion_drop_frame(void) {
     if(had)publish(NULL);
     return had;
 }
+/* Conservative fragmentation relief: stop playback and let the kept frame go,
+ * releasing the decoder's small internal-SRAM blocks (macroblock maps, SPS
+ * copies, hot blocks) so a fragmented internal heap can coalesce, then hold
+ * admission off briefly. Never touches call/session/audio state: skipped while
+ * voice is busy. The persistent worker stack stays (it is not churn). True if
+ * something was released. */
+bool muse_avatar_motion_shed(void) {
+    if(voice_busy()) return false;
+    portENTER_CRITICAL(&s_guard);bool had=s_frame!=NULL;portEXIT_CRITICAL(&s_guard);
+    if(!atomic_load(&s_running) && !had) return false;
+    bool stopped=muse_avatar_motion_yield(true);
+    bool dropped=stopped && muse_avatar_motion_drop_frame();
+    if(stopped) atomic_store(&s_retry_after,esp_timer_get_time()+30000000);
+    muse_avatar_motion_yield(false);
+    return stopped && (had || dropped);
+}
 bool muse_avatar_motion_frees(size_t need) {
     size_t free=heap_caps_get_free_size(MALLOC_CAP_SPIRAM),frame=0;
     portENTER_CRITICAL(&s_guard);
@@ -322,7 +344,7 @@ static frame_t *make_frame(const muse_pic_t *pic,int w,int h,int clip,unsigned e
     f->view=(muse_avatar_image_t){.data={pixels,w,h},.revision=++s_revision,.release=release_frame};
     f->refs=1;f->clip=clip;f->epoch=epoch;return f;
 }
-static void run(void *arg) {
+static void worker_session(void *arg) {
     (void)arg;
     uint8_t source[32],binding[32];unsigned epoch=0;
     muse_avatar_pack_t pack={0};uint8_t *bytes=NULL,*scratch=NULL;
@@ -510,7 +532,15 @@ static void run(void *arg) {
     muse_vdec_close(dec);heap_caps_free(bytes);heap_caps_free(scratch);
     atomic_store(&s_held,0);
     atomic_store(&s_loaded,0);atomic_store(&s_allocated,0);atomic_store(&s_retry_after,retained && (idle_stop || yielded)?0:esp_timer_get_time()+(admission_failed?30000000:1000000));atomic_store(&s_running,false);
-    vTaskDeleteWithCaps(NULL);
+}
+/* Persistent shell: one session per wake, then block until the next tick asks
+ * for work. The stack and task live for the boot; idle-stop releases the
+ * decoder, pack and scratch (in the session) but never the stack. */
+static void run(void *arg) {
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        worker_session(arg);
+    }
 }
 bool muse_avatar_motion_preview(unsigned clip) {
     if(clip>=MUSE_AVATAR_CLIPS || !(atomic_load(&s_coverage)&(1u<<clip)))return false;
@@ -542,20 +572,36 @@ void muse_avatar_motion_tick(const muse_pose_t *pose) {
     if((bound||builtin) && !atomic_load(&s_failed) && !atomic_load(&s_yields) && esp_timer_get_time()>=atomic_load(&s_retry_after)) {
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_18 || CONFIG_MUSE_BOARD_WAVESHARE_S3_216
         if(atomic_load(&s_running))return;
-        /* Avoid creating the task and loading the pack when memory is tight. */
+        /* Avoid loading the pack when memory is tight. */
         if(heap_caps_get_free_size(MUSE_SIMD_CAPS)<MOTION_SRAM_MIN+MOTION_STACK_BYTES+2048) {
+            atomic_store(&s_retry_after,esp_timer_get_time()+1000000);
+            return;
+        }
+        /* The one-time worker stack is a contiguous internal-DMA request: a
+         * fragmented heap with enough total free can still lack the block.
+         * Check largest before the first create (after it, the stack is held). */
+        if(!s_worker_task && heap_caps_get_largest_free_block(MUSE_SIMD_CAPS)<MOTION_STACK_BYTES+2048) {
             atomic_store(&s_retry_after,esp_timer_get_time()+1000000);
             return;
         }
 #endif
         bool expected=false;
-        if(atomic_compare_exchange_strong(&s_running,&expected,true) &&
-            /* Match the SDK video decoder: core 0 leaves the UI/audio core
-             * free, rather than letting first FPU use pin this task to it,
-             * and the decoder works in this stack, so main SRAM, never LP RAM
-             * (muse_mem.h). */
-            xTaskCreatePinnedToCoreWithCaps(run,"avatar_motion",MOTION_STACK_BYTES,NULL,1,NULL,0,MUSE_SIMD_CAPS)!=pdPASS)
-            atomic_store(&s_running,false);
+        if(atomic_compare_exchange_strong(&s_running,&expected,true)) {
+            if(!s_worker_task) {
+                /* Match the SDK video decoder: core 0 leaves the UI/audio core
+                 * free, rather than letting first FPU use pin this task to it,
+                 * and the decoder works in this stack, so main SRAM, never LP RAM
+                 * (muse_mem.h). Created once and kept: idle-stop blocks the task
+                 * on a notification, never frees its stack. */
+                if(xTaskCreatePinnedToCoreWithCaps(run,"avatar_motion",MOTION_STACK_BYTES,NULL,1,&s_worker_task,0,MUSE_SIMD_CAPS)!=pdPASS) {
+                    s_worker_task=NULL;
+                    atomic_store(&s_running,false);
+                    atomic_store(&s_retry_after,esp_timer_get_time()+1000000);
+                    return;
+                }
+            }
+            xTaskNotifyGive(s_worker_task);
+        }
     }
 }
 void muse_avatar_motion_status(void) {

@@ -154,8 +154,10 @@ static bool hook_replay(void)
         return false;
     }
     if (muse_feedback_silent()) {
-        /* Silent: no sound; the reply's text still shows (SPEC §4.6). */
-        char page[MUSE_CAPTION_MAX];
+        /* Silent: no sound; the reply's text still shows (SPEC §4.6). The
+         * caption-sized scratch is static PSRAM, not on the 4 KB input-task
+         * stack (A4); hook_replay runs only on that one task, so it's safe. */
+        MUSE_CAPTION_BSS static char page[MUSE_CAPTION_MAX];
         portENTER_CRITICAL(&s_text_lock);
         strlcpy(page, s_text, sizeof(page));
         portEXIT_CRITICAL(&s_text_lock);

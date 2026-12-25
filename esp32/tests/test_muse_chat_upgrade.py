@@ -77,6 +77,10 @@ static void *digits_malloc(size_t n)
     return p;
 }
 #define malloc digits_malloc
+/* ws_upgrade's grow-only reconnect scratch uses the session's PSRAM-preferred
+ * allocator; here it is the digits-filled malloc, so a parse past the bytes
+ * read still shows as a wrong status. */
+static void *psram_alloc(size_t n) { return digits_malloc(n); }
 '''
 
 

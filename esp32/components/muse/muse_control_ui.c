@@ -69,9 +69,6 @@ static const char *TAG = "muse_ctl";
 #define EDGE_BAND_PX     24    /* edge start band, SPEC §6.1 proposal (待标定) */
 #define OPEN_TRAVEL_PX   40    /* pull-down travel that opens the bar (待标定) */
 #define BACK_TRAVEL_PX   32    /* inward travel that closes the bar (待标定) */
-#define VOL_STEP_PCT     6     /* ~6% steps / 17 levels, SPEC §6.2 (待标定) */
-#define VOL_MIN_PCT      12    /* lowest audible non-zero level, C-07 (待标定) */
-#define VOL_MAX_PCT      90    /* max non-distorting level, C-08 (待标定) */
 #define NVS_IDLE_MS      2000  /* commit this long after the last adjustment, SPEC §6.2 (待标定) */
 #define TICK_MS          200   /* debounce / auto-close poll (待标定) */
 
@@ -86,7 +83,6 @@ static lv_obj_t *s_dnd_sw;
 #endif
 static lv_obj_t *s_bright_title, *s_vol_title, *s_settings_title;
 static int s_last_audible;
-static bool s_silent;
 static void refresh_titles(void);
 static int s_w, s_h, s_bar_h;
 static bool s_updating;             /* widget sync in progress: no event echo */
@@ -103,17 +99,6 @@ static int s_x0, s_y0;
 static muse_volume_swipe_t s_vswipe;
 
 /* ---- boundary clamping + feedback (FR-16) ---- */
-
-static int vol_clamp(int raw)
-{
-    if (raw <= 0) {
-        return 0;   /* 0 = mute, linked to speaker off (replies turn to text) */
-    }
-    int v = ((raw + VOL_STEP_PCT / 2) / VOL_STEP_PCT) * VOL_STEP_PCT;
-    if (v < VOL_MIN_PCT) v = VOL_MIN_PCT;   /* min audible, C-07 (待标定) */
-    if (v > VOL_MAX_PCT) v = VOL_MAX_PCT;   /* max clean, C-08 (待标定) */
-    return v;
-}
 
 static void bound_hit(int which)
 {
@@ -210,7 +195,6 @@ static void bar_show(void)
     if (!s_bar || atomic_load(&s_open)) {
         return;
     }
-    s_silent = muse_settings_product_u8("silent", 0);
     sync_widgets();
     lv_obj_remove_flag(s_bar, LV_OBJ_FLAG_HIDDEN);
     atomic_store(&s_open, true);
@@ -258,9 +242,9 @@ static void on_vol_slider(lv_event_t *e)
         return;
     }
     int raw = lv_slider_get_value(s_vol_slider);
-    int v = vol_clamp(raw);
+    int v = muse_settings_volume_clamp(raw);
     vol_apply(v);
-    if (raw >= 100 || (v == VOL_MAX_PCT && raw > v)) {
+    if (raw >= 100 || (v == MUSE_VOL_MAX_PCT && raw > v)) {
         bound_hit(1);
     } else if (raw <= 0) {
         bound_hit(-1);
@@ -297,7 +281,7 @@ static void on_mute_sw(lv_event_t *e)
     }
     bool mute = lv_obj_has_state(s_mute_sw, LV_STATE_CHECKED);
     if (!mute && (s_pending_vol >= 0 ? s_pending_vol : muse_settings_volume()) == 0) {
-        vol_apply(s_last_audible ? s_last_audible : VOL_MIN_PCT);
+        vol_apply(s_last_audible ? s_last_audible : MUSE_VOL_MIN_PCT);
     } else {
         muse_settings_set_speaker_on(!mute);
     }
@@ -394,10 +378,10 @@ static void refresh_titles(void)
     bool mute = lv_obj_has_state(s_mute_sw, LV_STATE_CHECKED);
     /* This switch mutes the speaker (speaker_on); the settings Silent row is
      * a different state (mute all). Name them apart so the two "静音" controls
-     * don't read as one (the IA review). Labels only — the state logic stays. */
+     * don't read as one (the IA review). Labels only — the state logic stays;
+     * the label never claims the product Silent mode it does not control. */
     const char *text = muse_lang_is_zh() ? "扬声器静音" : "Speaker mute";
 #if CONFIG_MUSE_FEEDBACK
-    if (s_silent) text = muse_lang_menu("Silent");
     lv_label_set_text_fmt(lv_obj_get_child(s_dnd_sw, 0), "%s%s",
                           muse_feedback_dnd() ? LV_SYMBOL_OK "  " : "", muse_lang_is_zh() ? "勿扰" : "DND");
 #endif
@@ -518,11 +502,11 @@ static void on_indev(lv_event_t *e)
         }
         if (muse_volume_swipe_move(&s_vswipe, p.x, p.y)) {
             int raw = s_vswipe.value;
-            int v = vol_clamp(raw);
+            int v = muse_settings_volume_clamp(raw);
             if (v != s_vol_now) {
                 vol_apply(v);
             }
-            if (raw >= 100 || (v == VOL_MAX_PCT && raw > v)) {
+            if (raw >= 100 || (v == MUSE_VOL_MAX_PCT && raw > v)) {
                 bound_hit(1);
             } else if (raw <= 0) {
                 bound_hit(-1);
@@ -591,5 +575,5 @@ void muse_control_ui_attach(lv_indev_t *indev)
 #endif
     atomic_store(&s_attached, true);
     ESP_LOGI(TAG, "control bar on: edge %dpx, vol %d..%d%% step %d, NVS idle %dms (待标定)",
-             EDGE_BAND_PX, VOL_MIN_PCT, VOL_MAX_PCT, VOL_STEP_PCT, NVS_IDLE_MS);
+             EDGE_BAND_PX, MUSE_VOL_MIN_PCT, MUSE_VOL_MAX_PCT, MUSE_VOL_STEP_PCT, NVS_IDLE_MS);
 }

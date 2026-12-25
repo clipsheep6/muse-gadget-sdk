@@ -17,6 +17,8 @@
 #include "muse_restart.h"
 #include "muse_bootguard.h"
 #include "muse_recovery.h"   /* FR-11 setup-failure prompts (P1-T12) */
+#include "muse_state.h"      /* the lazy BLE start-failure caption (start_ble_setup_server_if_needed) */
+#include "muse_feedback.h"   /* the pairing-confirm ambient cue (feedback contract) */
 #include "app.h"
 #include "stack_monitor.h"
 
@@ -152,6 +154,7 @@
 #include "muse_passcode.h"
 #include "muse_voice.h"
 #include "muse_clock.h"
+#include "muse_avatar_motion.h"   // muse_avatar_motion_shed: fragmentation relief
 // Muse joins Wi-Fi from its own settings, before or without pairing.
 #define WIFI_WITHOUT_PAIRING 1
 #else
@@ -5706,6 +5709,7 @@ static void on_pairing_client_finished(uint32_t session_generation) {
     ui_set_status("confirm_required");
     led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
     setup_window_lock_give();
+    muse_feedback_emit(MUSE_FB_NEEDS_INPUT);   /* the confirm prompt is up: input needed (outside the lock) */
 #if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
     pair_confirm_console_pending();   // a test rig answers ">pair.confirm"
 #endif
@@ -5806,6 +5810,21 @@ static void on_wifi_scan_unsupported(void) {
 }
 #endif
 
+/* The BLE controller's largest contiguous internal-DMA need on a local-controller
+ * board (the 216 route-A lazy start; app.c's boot comment: ~30 KB). Total free
+ * recovers after churn but the largest block ratchets down, so a lazy start can
+ * fail with plenty free. Also the heartbeat's fragmentation shed trigger. */
+#define BLE_CTRL_DMA_CONTIG_BYTES (30 * 1024)
+/* Below this largest DMA block the Link TX gates start to hold; warn before stall. */
+#define FRAG_DMA_WARN_BYTES (16 * 1024)
+/* Per-boot low watermark of the largest internal DMA block (the ratchet metric). */
+static size_t s_min_largest_dma = SIZE_MAX;
+#if CONFIG_MUSE_ENABLED
+/* Shed reclaimable avatar state at most this often when largest DMA is low. */
+#define FRAG_SHED_COOLDOWN_US 60000000
+static int64_t s_last_frag_shed_us;
+#endif
+
 static void start_ble_setup_server_if_needed(void) {
     if (s_ble_started) return;
 
@@ -5841,7 +5860,46 @@ static void start_ble_setup_server_if_needed(void) {
     bool safe_identity = false;
 #endif
     ble_server_set_safe_identity(safe_identity || ble_server_bench_safe_identity_take());
+#if CONFIG_MUSE_ENABLED && !CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+    // Pre-check the largest contiguous internal-DMA block before the controller
+    // init (a ~30 KB request). On a lazy start TLS/VM churn may have ratcheted it
+    // below the need while total free looks fine: shed reclaimable avatar state
+    // and re-check, so a doomed controller init never runs and fragments further.
+    // A boot-time start on a clean heap passes trivially; the hosted (P4)
+    // controller lives on the coprocessor and needs no local block.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < BLE_CTRL_DMA_CONTIG_BYTES) {
+        muse_avatar_motion_shed();
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (largest < BLE_CTRL_DMA_CONTIG_BYTES) {
+            ESP_LOGE(TAG, "BLE setup deferred: largest internal DMA block %u B < %u B the controller needs; "
+                          "open Phone Setup again to retry, or restart the device",
+                     (unsigned)largest, (unsigned)BLE_CTRL_DMA_CONTIG_BYTES);
+            ui_set_ble("start_failed");
+            ui_set_status("error_ble_start");
+#if CONFIG_MUSE_RECOVERY
+            muse_state_set_caption_owned("PHONE SETUP CAN'T START - open Phone Setup again to "
+                                         "retry; if it keeps failing, restart the device and retry");
+#endif
+            return;   // not latched: the next Phone Setup open retries
+        }
+    }
+#endif
     ble_server_start(identity_ble_name(), &cb);
+    if (!ble_server_is_started()) {
+        // ble_server_start() is void and bails silently on controller-init
+        // failure (internal DMA fragmented by TLS/VM on a lazy start). Don't
+        // latch: a later Phone Setup open retries, and a restart inits the
+        // controller fresh at boot.
+        ESP_LOGE(TAG, "BLE setup failed to start; open Phone Setup again to retry, "
+                      "or restart the device and retry");
+        ui_set_ble("start_failed");
+        ui_set_status("error_ble_start");
+#if CONFIG_MUSE_RECOVERY
+        muse_state_set_caption_owned("PHONE SETUP CAN'T START - open Phone Setup again to "
+                                     "retry; if it keeps failing, restart the device and retry");
+#endif
+        return;
+    }
     muse_boot_mark("ble_started");
     s_ble_started = true;
     heap_snapshot("after ble_start");
@@ -5906,7 +5964,7 @@ static const ble_commands_ops_t s_ble_cmd_ops = {
 #endif
 
 // True: opened. False: not verifiably unset (config_setup_unset()): set up, a setup a boot left for the next one, or
-// one it holds (its tokens withheld either way).
+// one it holds (its tokens withheld either way); or BLE failed to start (its failure prompt stands, a retry reopens).
 static bool open_setup_window(const char *reason) {
     if (!config_setup_unset()) {
         ESP_LOGI(TAG, "%s ignored; %s", reason,
@@ -5915,6 +5973,7 @@ static bool open_setup_window(const char *reason) {
     }
 
     start_ble_setup_server_if_needed();
+    if (!ble_server_is_started()) return false;   // no advertising to enter; the start-failure prompt stands
     enter_advertising_state(reason);
     return true;
 }
@@ -6761,7 +6820,8 @@ bool app_vm_credentials(const char *want_vm, char *vm_id, size_t id_cap,
 #if CONFIG_MUSE_ENABLED
 void app_ble_companion_set(bool advertise) {
     if (advertise) start_ble_setup_server_if_needed();
-    ble_server_set_companion_advertising(advertise);
+    ble_server_set_companion_advertising(advertise);   // kept even on a failed start: a retry re-advertises
+    if (advertise && !ble_server_is_started()) return;   // the start-failure prompt stands, not "companion"
     if (config_setup_complete()) ui_set_ble(advertise ? "companion" : "off");
 }
 
@@ -8056,11 +8116,12 @@ void app_run(void) {
 #endif
         size_t free_dma = heap_caps_get_free_size(MALLOC_CAP_DMA);
         size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+        if (largest_dma < s_min_largest_dma) s_min_largest_dma = largest_dma;   // per-boot ratchet watermark
         size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         tunnel_stats_t tun;
         tunnel_netif_get_stats(&tun);
         ESP_LOGI(HEARTBEAT_TAG, "hb t=%llds setup=%s wifi=%s ws=%s raw=%s ble=%s "
-                       "int=%uK/%uK min=%uK%s dma=%uK/%uK psram=%uK "
+                       "int=%uK/%uK min=%uK%s dma=%uK/%uK dma_min=%uK psram=%uK "
                        "tun rx+%lu/%luB tx+%lu/%luB drop+%lu",
                  esp_timer_get_time() / 1000000,
                  s_setup_stage,
@@ -8074,6 +8135,7 @@ void app_run(void) {
                  retention,
                  (unsigned)(free_dma / 1024),
                  (unsigned)(largest_dma / 1024),
+                 (unsigned)(s_min_largest_dma / 1024),
                  (unsigned)(free_psram / 1024),
                  (unsigned long)(tun.rx_pkts - prev_tun.rx_pkts),
                  (unsigned long)(tun.rx_bytes - prev_tun.rx_bytes),
@@ -8081,6 +8143,25 @@ void app_run(void) {
                  (unsigned long)(tun.tx_bytes - prev_tun.tx_bytes),
                  (unsigned long)(tun.tx_dropped - prev_tun.tx_dropped));
         prev_tun = tun;
+#if CONFIG_MUSE_ENABLED
+        // Largest-block ratchet watchdog: total free recovers after churn but the
+        // largest contiguous DMA block does not, and BLE (~30 KB), Link TX and
+        // I2S realloc need contiguous room. Below the controller's need, shed
+        // reclaimable avatar state (never call/audio) so the heap can coalesce;
+        // warn at the Link TX floor before it stalls. Monitoring + conservative
+        // shedding only: no defragmentation or reboot policy here.
+        if (largest_dma < BLE_CTRL_DMA_CONTIG_BYTES &&
+            esp_timer_get_time() - s_last_frag_shed_us > FRAG_SHED_COOLDOWN_US &&
+            muse_avatar_motion_shed()) {
+            s_last_frag_shed_us = esp_timer_get_time();
+            ESP_LOGW(HEARTBEAT_TAG, "fragmentation: largest DMA %uK < %uK; shed avatar caches to coalesce",
+                     (unsigned)(largest_dma / 1024), (unsigned)(BLE_CTRL_DMA_CONTIG_BYTES / 1024));
+        }
+        if (largest_dma < FRAG_DMA_WARN_BYTES) {
+            ESP_LOGW(HEARTBEAT_TAG, "fragmentation: largest DMA %uK below Link TX floor %uK; link may stall",
+                     (unsigned)(largest_dma / 1024), (unsigned)(FRAG_DMA_WARN_BYTES / 1024));
+        }
+#endif
 #if CONFIG_HOMEHUB_BLE_PERSISTENT
         ble_basic_notify_status();
 #endif

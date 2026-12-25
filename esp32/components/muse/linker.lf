@@ -40,6 +40,9 @@ entries:
         muse_turn_dot (muse_extram_bss)
         muse_mic_ring (muse_extram_bss)
         muse_lvgl_hold (muse_extram_bss)
+        # The language/font-chain state (muse_lang.c): the lv_font_t chain and
+        # copies are built and read only from the UI task, so PSRAM serves them.
+        muse_lang (muse_extram_bss)
         # The feedback earcon scratch (muse_feedback.c): task-only, copied
         # into the audio path's internal DMA staging before it plays.
         if MUSE_FEEDBACK = y:

@@ -18,10 +18,20 @@
  * (protocol host-verified against the live service).
  *
  * Concurrency: the session task calls start/read/state/cancel (non-blocking);
- * a persistent fetch task owns one WSS request at a time; the websocket client's
- * own task delivers audio through the event handler into a PSRAM ring. A
- * generation number tags each request so a superseded request's bytes never
- * reach read(). The ring and the outcome flags are guarded by s_lock. */
+ * a persistent fetch task owns one WSS connection at a time; the websocket
+ * client's own task delivers audio through the event handler into the shared
+ * streaming core's PSRAM ring (muse_tts_stream.c: bounded queue, producer
+ * backpressure, generation cancel, progress watchdog). A generation number
+ * tags each turn so a superseded turn's bytes never reach read().
+ *
+ * Connection reuse (pool capacity 1): one WSS client serves every sentence of
+ * a reply — Edge takes sequential turns on one connection, each a fresh
+ * speech.config + ssml with a new X-RequestId. Only a clean turn.end retains
+ * the socket; a failure, close or superseded turn destroys it and the next
+ * start reconnects. Cancel / session end request a close that the fetch task
+ * performs (the session task never blocks on teardown). This removes the
+ * per-sentence ~16.4 KB internal-DMA churn (2x4 KB WS buffers + 8 KB client
+ * task stack) and the per-sentence TLS handshake. */
 
 #include "muse_tts_edge.h"
 
@@ -36,12 +46,13 @@
 #include "esp_random.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "muse_tts_drm.h"
+#include "muse_tts_stream.h"
 #include "noise_device_key_time.h"
+#include "nvs.h"
 
 static const char *TAG = "muse_tts_edge";
 
@@ -57,67 +68,44 @@ static const char *TAG = "muse_tts_edge";
 #define EDGE_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
                 " (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0"
 #define EDGE_ORIGIN "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
-#define BIT_REQ BIT0
 
 static struct {
-    uint8_t *ring;
-    size_t head, tail, used;
-    char *pending_text;              /* queued request text, owned */
-    uint32_t pending_gen;
-    uint32_t gen;                    /* current generation (start/cancel advance it) */
-    muse_tts_state_t state;
+    muse_tts_stream_t stream;
     char voice[64];
-    bool ready;
+    bool close_req;                  /* cancel/session end asked to close the retained socket */
 } s_e;
 
-static SemaphoreHandle_t s_lock;
-static EventGroupHandle_t s_eg;
+/* Microsoft rotates the TrustedClientToken / GEC version / UA; a 403 from a
+ * rotation can't be fixed by the clock-skew retry. NVS overrides (namespace
+ * "muse_tts", keys edge_token / edge_gec / edge_ua) recover without reflashing;
+ * a reboot applies them. Compiled defaults stay when a key is unset. */
+static char s_token[64] = TRUSTED_TOKEN;
+static char s_gec[32] = GEC_VERSION;
+static char s_ua[160] = EDGE_UA;
 
-/* One in-flight request. The fetch task allocates it and passes it as the event
- * handler arg; the handler tags every write with gen so stale events are dropped. */
+static void load_override(const char *key, char *buf, size_t cap, const char *def) {
+    nvs_handle_t h;
+    if (nvs_open("muse_tts", NVS_READONLY, &h) != ESP_OK) return;
+    size_t len = cap;
+    if (nvs_get_str(h, key, buf, &len) != ESP_OK || !buf[0]) strcpy(buf, def);
+    nvs_close(h);
+}
+
+/* The retained connection and its current turn. Created and destroyed only on
+ * the fetch task; the event handler tags every write with gen so stale events
+ * are dropped. Connection liveness (connected/closed) outlives a turn; the
+ * turn flags and reassembly state reset at each start. */
 typedef struct {
     uint32_t gen;
     esp_websocket_client_handle_t client;
     bool connected, turn_end, failed, closed;
     int handshake_status;
-    size_t written;                  /* bytes accepted into the ring (stream progress) */
     uint8_t *frame;
     int frame_len, frame_total;
     uint8_t frame_op;
 } edge_req_t;
 
-/* ---- Ring (call under s_lock) ---- */
-
-static void ring_clear(void) { s_e.head = s_e.tail = s_e.used = 0; }
-
-static size_t ring_write(const uint8_t *p, size_t n) {
-    size_t space = RING_CAP - s_e.used;
-    if (n > space) n = space;        /* partial write: the caller waits for room (backpressure) */
-    size_t first = RING_CAP - s_e.head;
-    if (first > n) first = n;
-    memcpy(s_e.ring + s_e.head, p, first);
-    if (n > first) memcpy(s_e.ring, p + first, n - first);
-    s_e.head = (s_e.head + n) % RING_CAP;
-    s_e.used += n;
-    return n;
-}
-
-static size_t ring_read(uint8_t *p, size_t n) {
-    if (n > s_e.used) n = s_e.used;
-    size_t first = RING_CAP - s_e.tail;
-    if (first > n) first = n;
-    memcpy(p, s_e.ring + s_e.tail, first);
-    if (n > first) memcpy(p + first, s_e.ring, n - first);
-    s_e.tail = (s_e.tail + n) % RING_CAP;
-    s_e.used -= n;
-    return n;
-}
-
-static void set_state(uint32_t gen, muse_tts_state_t st) {
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (gen == s_e.gen) s_e.state = st;
-    xSemaphoreGive(s_lock);
-}
+static edge_req_t *s_conn;           /* fetch-task owned; NULL when no socket is retained */
 
 /* ---- Request builders ---- */
 
@@ -199,21 +187,41 @@ static char *build_ssml(const char *text, const char *voice) {
 static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *ev) {
     edge_req_t *r = arg;
     esp_websocket_event_data_t *d = ev;
-    if (!r || r->gen != s_e.gen) return;   /* a superseded request: drop */
+    if (!r) return;
+    /* Connection-level events (CONNECTED/ERROR/DISCONNECTED/CLOSED) always
+     * apply: an idle close between turns — or after cancel advanced the
+     * generation — must still mark the retained socket dead. Only DATA is
+     * generation-gated. */
     switch (id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
         r->connected = true;
-        xSemaphoreGive(s_lock);
+        xSemaphoreGive(s_e.stream.lock);
         break;
     case WEBSOCKET_EVENT_DATA: {
+        /* Drop a superseded turn's bytes (gen advanced) and any trailing bytes
+         * after this turn's turn.end: on a reused socket the connection's gen
+         * is re-tagged at the next start, so turn_end is what closes a turn. */
+        if (r->gen != muse_tts_stream_gen(&s_e.stream) || r->turn_end) break;
         if (d->op_code != 0x1 && d->op_code != 0x2 && d->op_code != 0x0) break;
         if (d->payload_offset == 0) {
             r->frame_len = 0;
             r->frame_total = d->payload_len;
             r->frame_op = d->op_code;
         }
-        if (d->data_len > 0 && d->payload_offset + d->data_len <= FRAME_CAP) {
+        if (r->frame_total > FRAME_CAP || d->payload_offset + d->data_len > FRAME_CAP) {
+            /* An oversized message can never reassemble: fail the request
+             * loudly. Skipping it would leave frame_len short of frame_total
+             * forever — an audible gap (or a hung turn.end) with no signal. */
+            ESP_LOGW(TAG, "ws message too large (%d B, cap %d): request failed",
+                     d->payload_len, FRAME_CAP);
+            xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+            r->failed = true;
+            xSemaphoreGive(s_e.stream.lock);
+            muse_tts_stream_fail(&s_e.stream, r->gen);
+            break;
+        }
+        if (d->data_len > 0) {
             memcpy(r->frame + d->payload_offset, d->data_ptr, d->data_len);
             r->frame_len = d->payload_offset + d->data_len;
         }
@@ -227,71 +235,59 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *ev) {
                     int hl = (r->frame[0] << 8) | r->frame[1];
                     int off = 2 + hl;
                     if (off <= flen) {
-                        /* Backpressure: wait for ring room rather than drop audio
-                         * bytes (a full ring means playback is behind; this task
-                         * stalling holds the websocket read with it). Cancel (gen
-                         * advance), a close, or a reader stalled EDGE_STALL_MS
-                         * aborts the request — reported, never a silent gap. */
-                        size_t done = 0, total = (size_t)(flen - off);
-                        int idle_ms = 0;
-                        while (done < total) {
-                            xSemaphoreTake(s_lock, portMAX_DELAY);
-                            if (r->gen != s_e.gen || r->failed || r->closed) {
-                                xSemaphoreGive(s_lock);
-                                return;
-                            }
-                            size_t n = ring_write(r->frame + off + done, total - done);
-                            done += n;
-                            r->written += n;
-                            xSemaphoreGive(s_lock);
-                            if (done >= total) break;
-                            if (n) {
-                                idle_ms = 0;
-                            } else if ((idle_ms += RING_WAIT_MS) >= EDGE_STALL_MS) {
-                                xSemaphoreTake(s_lock, portMAX_DELAY);
-                                r->failed = true;
-                                xSemaphoreGive(s_lock);
-                                return;
-                            }
-                            vTaskDelay(pdMS_TO_TICKS(RING_WAIT_MS));
-                        }
+                        /* Backpressure in the shared core: wait for ring room
+                         * rather than drop audio bytes (a full ring means
+                         * playback is behind; this task stalling holds the
+                         * websocket read with it). Cancel (gen advance), a
+                         * close, or a reader stalled EDGE_STALL_MS aborts the
+                         * request — reported, never a silent gap. */
+                        muse_tts_stream_write(&s_e.stream, r->gen, r->frame + off,
+                                              (size_t)(flen - off), &r->closed);
                     }
                 }
             } else if (op == 0x1) {
                 r->frame[flen] = '\0';
                 if (strstr((char *)r->frame, "Path:turn.end")) {
-                    xSemaphoreTake(s_lock, portMAX_DELAY);
+                    xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
                     r->turn_end = true;
-                    xSemaphoreGive(s_lock);
+                    xSemaphoreGive(s_e.stream.lock);
                 }
             }
         }
         break;
     }
     case WEBSOCKET_EVENT_ERROR:
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
         r->failed = true;
         r->handshake_status = d->error_handle.esp_ws_handshake_status_code;
-        xSemaphoreGive(s_lock);
+        xSemaphoreGive(s_e.stream.lock);
+        muse_tts_stream_fail(&s_e.stream, r->gen);
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
         r->closed = true;
-        xSemaphoreGive(s_lock);
+        xSemaphoreGive(s_e.stream.lock);
         break;
     default:
         break;
     }
 }
 
-static void req_destroy(edge_req_t *r) {
-    if (r->client) {
-        esp_websocket_client_close(r->client, pdMS_TO_TICKS(500));
-        esp_websocket_client_destroy(r->client);
+/* Drop the retained connection (fetch task only). */
+static void conn_destroy(void) {
+    if (!s_conn) return;
+    if (s_conn->client) {
+        /* No graceful close: its close-frame send blocks portMAX_DELAY on a
+         * dead network (TCP retransmit, minutes), stalling every next sentence
+         * behind this single-threaded teardown. destroy() stops the WS task;
+         * its blocking ops are bounded by network_timeout_ms and the ring wait
+         * by gen advance / EDGE_STALL_MS, so teardown stays bounded. */
+        esp_websocket_client_destroy(s_conn->client);
     }
-    free(r->frame);
-    free(r);
+    free(s_conn->frame);
+    free(s_conn);
+    s_conn = NULL;
 }
 
 /* ---- One request (fetch task context) ---- */
@@ -300,84 +296,114 @@ static void process_request(uint32_t gen, const char *text) {
     /* The DRM token needs an accurate clock; SNTP runs in the background. */
     uint64_t unix_s = 0;
     bool have_time = false;
-    for (int i = 0; i < 50 && gen == s_e.gen; i++) {
+    for (int i = 0; i < 50 && gen == muse_tts_stream_gen(&s_e.stream); i++) {
         if (noise_device_key_time_trusted_now(&unix_s) == NOISE_DEVICE_KEY_TIME_TRUSTED) {
             have_time = true;
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
-    if (gen != s_e.gen) return;
+    if (gen != muse_tts_stream_gen(&s_e.stream)) return;
     if (!have_time) {
         ESP_LOGW(TAG, "no trusted clock yet; speech unavailable");
-        set_state(gen, MUSE_TTS_FAILED);
+        muse_tts_stream_finish(&s_e.stream, gen, false);
         return;
     }
 
     char voice[64];
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
     memcpy(voice, s_e.voice, sizeof voice);
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_e.stream.lock);
 
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (gen != s_e.gen) return;
-        char token[82], id[33], url[600];
-        muse_tts_drm_token(unix_s, token);
-        random_hex(id, 16);
-        snprintf(url, sizeof url,
-                 "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
-                 "?TrustedClientToken=%s&ConnectionId=%s&Sec-MS-GEC=%s&Sec-MS-GEC-Version=%s",
-                 TRUSTED_TOKEN, id, token, GEC_VERSION);
+        if (gen != muse_tts_stream_gen(&s_e.stream)) return;
 
-        edge_req_t *r = calloc(1, sizeof *r);
-        if (!r) { set_state(gen, MUSE_TTS_FAILED); return; }
-        r->gen = gen;
-        r->frame = heap_caps_malloc(FRAME_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!r->frame) { free(r); set_state(gen, MUSE_TTS_FAILED); return; }
-
-        esp_websocket_client_config_t cfg = {0};
-        cfg.uri = url;
-        cfg.transport = WEBSOCKET_TRANSPORT_OVER_SSL;
-        cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        cfg.user_agent = EDGE_UA;
-        cfg.headers = "Origin: " EDGE_ORIGIN "\r\n";
-        cfg.buffer_size = 4096;
-        cfg.disable_auto_reconnect = true;
-        cfg.disable_pingpong_discon = true;   /* Edge need not answer pings */
-        cfg.network_timeout_ms = 10000;
-        cfg.task_stack = 8192;
-        cfg.task_prio = 5;
-        r->client = esp_websocket_client_init(&cfg);
-        if (!r->client) { req_destroy(r); set_state(gen, MUSE_TTS_FAILED); return; }
-        esp_websocket_register_events(r->client, WEBSOCKET_EVENT_ANY, ws_event, r);
-        esp_websocket_client_start(r->client);
-
-        /* Wait for the handshake. */
-        bool conn = false;
-        int hs = 0;
-        for (int i = 0; i < 1000 && gen == s_e.gen; i++) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            conn = r->connected;
-            hs = r->handshake_status;
-            bool stop = r->failed || r->closed;
-            xSemaphoreGive(s_lock);
-            if (conn || stop) break;
-            vTaskDelay(pdMS_TO_TICKS(10));
+        /* Reuse the retained socket when it is still connected: the next turn
+         * skips the TLS handshake and the ~16.4 KB internal buffer/stack
+         * allocation. A dead or suspect one is dropped and recreated. */
+        bool reuse = false;
+        if (s_conn) {
+            xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+            bool alive = s_conn->connected && !s_conn->closed && !s_conn->failed;
+            xSemaphoreGive(s_e.stream.lock);
+            reuse = alive && esp_websocket_client_is_connected(s_conn->client);
+            if (!reuse) conn_destroy();
         }
-        if (gen != s_e.gen) { req_destroy(r); return; }
-        if (!conn) {
-            req_destroy(r);
-            if (hs == 403 && attempt == 0) {
-                /* Clock skew: re-read the SNTP-backed clock and retry once. */
-                ESP_LOGW(TAG, "403; re-syncing clock and retrying");
-                uint64_t t;
-                if (noise_device_key_time_trusted_now(&t) == NOISE_DEVICE_KEY_TIME_TRUSTED) unix_s = t;
-                continue;
+        if (reuse) {
+            xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+            s_conn->gen = gen;
+            s_conn->turn_end = s_conn->failed = false;
+            s_conn->frame_len = s_conn->frame_total = 0;
+            xSemaphoreGive(s_e.stream.lock);
+        } else {
+            char token[82], id[33], url[600];
+            if (!muse_tts_drm_token(unix_s, token)) {
+                ESP_LOGW(TAG, "DRM token generation failed (no memory)");
+                muse_tts_stream_finish(&s_e.stream, gen, false);
+                return;
             }
-            ESP_LOGW(TAG, "handshake failed (status %d)", hs);
-            set_state(gen, MUSE_TTS_FAILED);
-            return;
+            random_hex(id, 16);
+            snprintf(url, sizeof url,
+                     "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
+                     "?TrustedClientToken=%s&ConnectionId=%s&Sec-MS-GEC=%s&Sec-MS-GEC-Version=%s",
+                     s_token, id, token, s_gec);
+
+            edge_req_t *r = calloc(1, sizeof *r);
+            if (!r) { muse_tts_stream_finish(&s_e.stream, gen, false); return; }
+            r->gen = gen;
+            r->frame = heap_caps_malloc(FRAME_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!r->frame) { free(r); muse_tts_stream_finish(&s_e.stream, gen, false); return; }
+
+            esp_websocket_client_config_t cfg = {0};
+            cfg.uri = url;
+            cfg.transport = WEBSOCKET_TRANSPORT_OVER_SSL;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            cfg.user_agent = s_ua;
+            cfg.headers = "Origin: " EDGE_ORIGIN "\r\n";
+            cfg.buffer_size = 4096;
+            cfg.disable_auto_reconnect = true;
+            cfg.disable_pingpong_discon = true;   /* Edge need not answer pings */
+            cfg.network_timeout_ms = 10000;
+            cfg.task_stack = 8192;
+            cfg.task_prio = 5;
+            r->client = esp_websocket_client_init(&cfg);
+            if (!r->client) {
+                free(r->frame); free(r);
+                muse_tts_stream_finish(&s_e.stream, gen, false);
+                return;
+            }
+            s_conn = r;
+            esp_websocket_register_events(r->client, WEBSOCKET_EVENT_ANY, ws_event, r);
+            esp_websocket_client_start(r->client);
+
+            /* Wait for the handshake. */
+            bool conn = false;
+            int hs = 0;
+            for (int i = 0; i < 1000 && gen == muse_tts_stream_gen(&s_e.stream); i++) {
+                xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+                conn = r->connected;
+                hs = r->handshake_status;
+                bool stop = r->failed || r->closed;
+                xSemaphoreGive(s_e.stream.lock);
+                if (conn || stop) break;
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            if (gen != muse_tts_stream_gen(&s_e.stream)) { conn_destroy(); return; }
+            if (!conn) {
+                conn_destroy();
+                if (hs == 403 && attempt == 0) {
+                    /* Clock skew: re-read the SNTP-backed clock and retry once. */
+                    ESP_LOGW(TAG, "403; re-syncing clock and retrying");
+                    uint64_t t;
+                    if (noise_device_key_time_trusted_now(&t) == NOISE_DEVICE_KEY_TIME_TRUSTED) unix_s = t;
+                    continue;
+                }
+                ESP_LOGW(TAG, "handshake failed (status %d)", hs);
+                muse_tts_stream_finish(&s_e.stream, gen, false);
+                return;
+            }
         }
+        edge_req_t *r = s_conn;
 
         char *cfgmsg = build_config();
         char *ssml = build_ssml(text, voice);
@@ -386,20 +412,29 @@ static void process_request(uint32_t gen, const char *text) {
                     esp_websocket_client_send_text(r->client, ssml, (int)strlen(ssml), pdMS_TO_TICKS(5000)) > 0;
         free(cfgmsg);
         free(ssml);
-        if (!sent) { req_destroy(r); set_state(gen, MUSE_TTS_FAILED); return; }
+        if (!sent) {
+            conn_destroy();
+            /* A send failure on a reused socket means it died between turns:
+             * retry once on a fresh connection before failing the sentence. */
+            if (reuse && attempt == 0) continue;
+            muse_tts_stream_finish(&s_e.stream, gen, false);
+            return;
+        }
 
         /* Stream until turn.end, error or close. Progress-based: a sentence still
          * producing bytes runs as long as it needs (the session's speaking cap
          * bounds the turn); only EDGE_STALL_MS with no bytes accepted fails it. */
         bool ok = false;
+        bool failed = false;
         size_t seen = 0;
         int idle_ms = 0;
-        while (gen == s_e.gen) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
+        while (gen == muse_tts_stream_gen(&s_e.stream)) {
+            xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
             ok = r->turn_end;
-            bool stop = r->failed || r->closed;
-            size_t written = r->written;
-            xSemaphoreGive(s_lock);
+            failed = r->failed || muse_tts_stream_failed(&s_e.stream, gen);
+            bool stop = failed || r->closed;
+            size_t written = muse_tts_stream_written(&s_e.stream);
+            xSemaphoreGive(s_e.stream.lock);
             if (ok || stop) break;
             if (written != seen) {
                 seen = written;
@@ -409,9 +444,21 @@ static void process_request(uint32_t gen, const char *text) {
             }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        req_destroy(r);
-        if (gen != s_e.gen) return;
-        set_state(gen, ok ? MUSE_TTS_DONE : MUSE_TTS_FAILED);
+        /* Retain only a clean turn on a live socket. A failure, close, stall or
+         * superseded turn leaves a suspect connection: drop it so the next
+         * start reconnects instead of reusing it. */
+        xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+        bool keep = ok && !failed && !r->closed && gen == muse_tts_stream_gen(&s_e.stream);
+        xSemaphoreGive(s_e.stream.lock);
+        if (keep) {
+            muse_tts_stream_finish(&s_e.stream, gen, true);   /* the socket stays for the next sentence */
+            return;
+        }
+        conn_destroy();
+        if (gen != muse_tts_stream_gen(&s_e.stream)) return;
+        /* A failed frame (oversized, error) wins over a late turn.end: the
+         * audio is corrupt, never report success on it (A4). */
+        muse_tts_stream_finish(&s_e.stream, gen, ok && !failed);
         return;
     }
 }
@@ -419,14 +466,15 @@ static void process_request(uint32_t gen, const char *text) {
 static void fetch_task(void *arg) {
     (void)arg;
     for (;;) {
-        xEventGroupWaitBits(s_eg, BIT_REQ, pdTRUE, pdFALSE, portMAX_DELAY);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        char *text = s_e.pending_text;
-        uint32_t gen = s_e.pending_gen;
-        bool take = text && gen == s_e.gen && s_e.state == MUSE_TTS_RUNNING;
-        if (take) s_e.pending_text = NULL;
-        xSemaphoreGive(s_lock);
-        if (!take) continue;
+        muse_tts_stream_wait(&s_e.stream);
+        xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+        bool close = s_e.close_req;
+        s_e.close_req = false;
+        xSemaphoreGive(s_e.stream.lock);
+        uint32_t gen;
+        char *text = muse_tts_stream_take(&s_e.stream, &gen);
+        if (close) conn_destroy();   /* cancel/session end: bounded, off the session task */
+        if (!text) continue;
         process_request(gen, text);
         free(text);
     }
@@ -435,45 +483,31 @@ static void fetch_task(void *arg) {
 /* ---- Provider interface (session task, non-blocking) ---- */
 
 static bool edge_start(const char *text) {
-    if (!s_e.ready || !text || !text[0]) return false;
-    size_t n = strlen(text) + 1;
-    char *copy = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!copy) return false;
-    memcpy(copy, text, n);
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_e.gen++;
-    free(s_e.pending_text);
-    s_e.pending_text = copy;
-    s_e.pending_gen = s_e.gen;
-    s_e.state = MUSE_TTS_RUNNING;
-    ring_clear();
-    xSemaphoreGive(s_lock);
-    xEventGroupSetBits(s_eg, BIT_REQ);
-    return true;
+    return muse_tts_stream_start(&s_e.stream, text);
 }
 
 static size_t edge_read(uint8_t *buf, size_t len) {
-    if (!s_e.ready || !buf || !len) return 0;
-    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return 0;
-    size_t n = ring_read(buf, len);
-    xSemaphoreGive(s_lock);
-    return n;
+    return muse_tts_stream_read(&s_e.stream, buf, len);
 }
 
 static muse_tts_state_t edge_state(void) {
-    return s_e.state;   /* aligned word read; written under s_lock */
+    return muse_tts_stream_state(&s_e.stream);
 }
 
 static void edge_cancel(void) {
-    if (!s_e.ready) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_e.gen++;
-    s_e.state = MUSE_TTS_IDLE;
-    free(s_e.pending_text);
-    s_e.pending_text = NULL;
-    ring_clear();
-    xSemaphoreGive(s_lock);
-    xEventGroupSetBits(s_eg, BIT_REQ);   /* wake the fetch task to abort any in-flight request */
+    if (!s_e.stream.ready) return;
+    xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+    s_e.close_req = true;   /* turn end/interruption: the retained socket closes too */
+    xSemaphoreGive(s_e.stream.lock);
+    muse_tts_stream_cancel(&s_e.stream);
+}
+
+void muse_tts_edge_session_end(void) {
+    if (!s_e.stream.ready) return;
+    xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
+    s_e.close_req = true;
+    xSemaphoreGive(s_e.stream.lock);
+    muse_tts_stream_kick(&s_e.stream);   /* the fetch task closes the retained socket */
 }
 
 static const muse_tts_provider_t s_provider = {
@@ -510,24 +544,23 @@ const muse_tts_voice_t *muse_tts_edge_voices(size_t *n) {
 }
 
 void muse_tts_edge_set_voice(const char *voice) {
-    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_e.stream.lock) xSemaphoreTake(s_e.stream.lock, portMAX_DELAY);
     if (!voice || !voice[0]) {
         strcpy(s_e.voice, VOICE_DEFAULT);
     } else {
         strncpy(s_e.voice, voice, sizeof s_e.voice - 1);
         s_e.voice[sizeof s_e.voice - 1] = '\0';
     }
-    if (s_lock) xSemaphoreGive(s_lock);
+    if (s_e.stream.lock) xSemaphoreGive(s_e.stream.lock);
 }
 
 void muse_tts_edge_init(void) {
-    if (s_e.ready) return;
+    if (s_e.stream.ready) return;
     strcpy(s_e.voice, VOICE_DEFAULT);
-    s_e.state = MUSE_TTS_IDLE;
-    s_lock = xSemaphoreCreateMutex();
-    s_eg = xEventGroupCreate();
-    s_e.ring = heap_caps_malloc(RING_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_lock || !s_eg || !s_e.ring) {
+    load_override("edge_token", s_token, sizeof s_token, TRUSTED_TOKEN);
+    load_override("edge_gec", s_gec, sizeof s_gec, GEC_VERSION);
+    load_override("edge_ua", s_ua, sizeof s_ua, EDGE_UA);
+    if (!muse_tts_stream_init(&s_e.stream, RING_CAP, EDGE_STALL_MS, RING_WAIT_MS)) {
         ESP_LOGE(TAG, "init failed: no ring/lock (speech stays off)");
         return;
     }
@@ -536,6 +569,6 @@ void muse_tts_edge_init(void) {
         ESP_LOGE(TAG, "init failed: no fetch task");
         return;
     }
-    s_e.ready = true;
+    s_e.stream.ready = true;
     ESP_LOGI(TAG, "ready (ring %u B PSRAM)", (unsigned)RING_CAP);
 }

@@ -181,7 +181,18 @@ esp_err_t muse_pmu_init(i2c_master_bus_handle_t bus, bool key_irqs)
     }
 
     uint8_t common = 0, en = 0, off = 0;
-    rd(REG_COMMON_CFG, &common);
+    esp_err_t cfg_err = rd(REG_COMMON_CFG, &common);
+    /* Arm the PWRON 16 s fallback whatever earlier firmware left (the
+     * datasheet default is off): the escape when firmware wedges while PWR is
+     * held and the 10 s off is disabled (muse_pmu_set_key_shutdown). A hold
+     * clears it; the release puts it back. */
+    if (cfg_err == ESP_OK && !(common & CFG_PWRON_16S)) {
+        if (wr(REG_COMMON_CFG, (common & ~CFG_COMMANDS) | CFG_PWRON_16S) == ESP_OK) {
+            common |= CFG_PWRON_16S;
+        } else {
+            ESP_LOGW(TAG, "PWRON 16 s fallback not armed");
+        }
+    }
     rd(REG_PWROFF_EN, &en);
     rd(REG_PWROFF_STATUS, &off);
     ESP_LOGI(TAG, "AXP2101 ready (hardware PWR hold-off 10 s, COMMON_CFG %02x, PWROFF_EN %02x, last off %02x)",

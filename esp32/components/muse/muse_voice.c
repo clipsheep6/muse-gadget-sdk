@@ -733,8 +733,19 @@ static void pre_reset(void)
 }
 
 /* Stores one successful read in the pre-roll (or the isolated waking hold). */
+static bool s_pre_off;   /* mic-off veto at the last pre_put: off-period audio is never kept */
 static void pre_put(void)
 {
+    if (muse_voice_capture_blocked()) {
+        /* Mic off: retain nothing, and drop any pre-roll captured before the
+         * veto so it can't seed an uplink after re-enable (privacy, B6). */
+        if (!s_pre_off) {
+            pre_reset();
+            s_pre_off = true;
+        }
+        return;
+    }
+    s_pre_off = false;
     pre_chunk_t *c = &s_pre[s_pre_next];
 #if MUSE_LOW_MEM
     c->start = s_pre_enc;
@@ -1459,6 +1470,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     muse_state_set_progress(0);   /* the recording's progress must not carry into the reply (#334) */
     muse_state_set_mode(MUSE_MODE_THINKING);
     muse_state_set_caption("%s", opening);
+    muse_feedback_emit(MUSE_FB_THINKING);   /* queued; the loop drains it while waiting (A1) */
     muse_replay_begin();   /* this reply's PCM recording starts; the old cache goes (P1-T7) */
     static int16_t buf[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
@@ -1475,6 +1487,11 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     *delivered = false;
     for (;;) {
         muse_state_poke();   /* an active turn is activity: no auto-sleep mid-reply (#286) */
+        /* While waiting (speaker idle) play the queued thinking earcon; once
+         * speech starts the reply owns the speaker, so stop draining (A1). */
+        if (!speaking && !done) {
+            muse_feedback_service();
+        }
         muse_chat_ev_t ev;
         while ((ev = muse_chat_turn_event(text, sizeof(text))) != MUSE_CHAT_EV_NONE) {
             switch (ev) {
@@ -1520,6 +1537,8 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
                 muse_wakeword_set_playback(false);
                 muse_replay_end();
                 go_idle(text);
+                muse_feedback_emit(MUSE_FB_ERROR);   /* the error cue, played now (A1) */
+                muse_feedback_service();
                 s_fail_caption = true;   /* cleared once Muse is back (voice_task) */
                 s_fail_away = false;
                 return false;
@@ -1625,6 +1644,8 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     muse_wakeword_set_playback(false);
     ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
              (esp_timer_get_time() - t0) / 1e6);
+    muse_feedback_emit(MUSE_FB_TURN_END);   /* the turn-end cue, speaker idle now (A1) */
+    muse_feedback_service();
     if (incomplete[0]) {
         /* A capped reply says so (#115), and the caption stays up. */
         ESP_LOGW(TAG, "muse: %s", incomplete);
@@ -2487,7 +2508,11 @@ static bool can_record(void)
     muse_chat_status_t st;
     muse_chat_status(&st);
     if (st.state == MUSE_CHAT_NOT_SET) {
-        go_idle("Set up Muse first");
+        /* A hint, not an owned caption: an owned caption would make setup_sync
+         * drop the pairing overlay and expose the main face (the unprovisioned
+         * talk leak, both boards). The setup face already guides pairing; the
+         * refusal just flashes a brief hint over it and stays. */
+        go_idle_for("Set up Muse first", 2500);
         return false;
     }
 #if !CONFIG_MUSE_RESEND_NOTES   /* with it, the oldest saved note makes room */
@@ -3873,6 +3898,12 @@ static void voice_task(void *arg)
                 pre_reset();
             }
 #endif
+            /* Queued earcons (control-bar boundaries, ambient cues) play on the
+             * voice task when the speaker is idle — the contract's service seam
+             * (A1). A reply or a client's stream owns the speaker otherwise. */
+            if (muse_state_mode(NULL) == MUSE_MODE_IDLE && !muse_chat_reply_waiting() && !client_playing()) {
+                muse_feedback_service();
+            }
             if (s_fail_caption && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
                 /* A turn that failed as Muse went out of reach keeps its
                  * caption until Muse is back. One that failed with Muse
@@ -3909,6 +3940,10 @@ static void voice_task(void *arg)
                 claim_audio(true);
                 atomic_store(&s_wifi_turn, true);
                 AT("a late reply");
+                /* A reply arrived outside an active turn: the ambient arrival
+                 * cue (chime + double buzz), played before the reply (A1). */
+                muse_feedback_emit(MUSE_FB_REPLY_ARRIVED);
+                muse_feedback_service();
                 pending_down = chat_reply(&delivered, "Muse has an answer", false);   /* a late reply: no note */
 #if CONFIG_MUSE_REALTIME_VOICE
                 if (pending_down && call_kept()) {   /* a call asked for goes first: a press with it starts nothing */

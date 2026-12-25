@@ -40,6 +40,7 @@ typedef int portMUX_TYPE;
 #define pdPASS 1
 #define pdTRUE 1
 #define pdMS_TO_TICKS(ms) (ms)
+#define portMAX_DELAY ((TickType_t)-1)
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define MALLOC_CAP_INTERNAL 4
@@ -54,9 +55,14 @@ void *heap_caps_malloc(size_t bytes,unsigned caps);
 void *heap_caps_calloc(size_t count,size_t bytes,unsigned caps);
 void heap_caps_free(void *ptr);
 size_t heap_caps_get_free_size(unsigned caps);
+size_t heap_caps_get_largest_free_block(unsigned caps);
 void vTaskDelay(TickType_t ticks);
 void vTaskDeleteWithCaps(TaskHandle_t task);
 BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,int core,unsigned caps);
+/* The persistent worker shell blocks on these; the harness drives worker_session
+ * directly, so they only need to exist for the shell to compile and link. */
+static inline void xTaskNotifyGive(TaskHandle_t task) {(void)task;}
+static inline uint32_t ulTaskNotifyTake(BaseType_t clear,TickType_t ticks) {(void)clear;(void)ticks;return 1;}
 TimerHandle_t xTimerCreate(const char *name,TickType_t ticks,BaseType_t repeat,void *id,void (*fn)(TimerHandle_t));
 BaseType_t xTimerStart(TimerHandle_t timer,TickType_t ticks);
 BaseType_t xTimerStop(TimerHandle_t timer,TickType_t ticks);
@@ -124,6 +130,8 @@ size_t heap_caps_get_free_size(unsigned caps) {
     pthread_mutex_lock(&heap_lock);size_t used=heap_used;pthread_mutex_unlock(&heap_lock);
     return heap_total?heap_total-used:scenario==4 && phase==1?32*1024:scenario==9?1300*1024:64*1024*1024;
 }
+/* The one-time worker-stack admission's largest-block check: mirror free size. */
+size_t heap_caps_get_largest_free_block(unsigned caps) {return heap_caps_get_free_size(caps);}
 muse_vdec_sps_t muse_vdec_sps_needs(const uint8_t *au,uint32_t len,muse_vdec_needs_t *out) {
     (void)au;(void)len;*out=(muse_vdec_needs_t){1,fake_dec_bytes(240,240)};return MUSE_VDEC_SPS_READ;
 }
@@ -139,7 +147,9 @@ BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*fn)(void *),const char *name,u
         assert(free_sram>=task_cost && caps==MUSE_SIMD_CAPS);
         free_sram-=task_cost;
     }
-    (void)name;(void)arg;(void)priority;(void)task;(void)stack;(void)core;assert((caps&MALLOC_CAP_INTERNAL) && !queued);queued=fn;return pdPASS;
+    (void)name;(void)arg;(void)priority;(void)stack;(void)core;assert((caps&MALLOC_CAP_INTERNAL) && !queued);queued=fn;
+    if(task)*task=(TaskHandle_t)1;   /* non-NULL: the worker is created once and kept */
+    return pdPASS;
 }
 muse_vdec_t *muse_vdec_open(uint8_t codec,int w,int h) {
     assert(codec==MUSE_VIDEO_CODEC_H264);opens++;
@@ -229,10 +239,12 @@ void vTaskDelay(TickType_t ticks) {
     if((scenario==24 || scenario==25) && atomic_load(&s_frames)>=9)selected=MUSE_AVATAR_BUILTIN;
 }
 static atomic_bool worker_go;   /* 14: the worker runs once its thread is known */
-static void *worker_main(void *arg) {(void)arg;while(!atomic_load(&worker_go))nap();void (*fn)(void *)=queued;queued=NULL;fn(NULL);return NULL;}
+static void *worker_main(void *arg) {(void)arg;while(!atomic_load(&worker_go))nap();worker_session(NULL);return NULL;}
 static void start_worker(void) {
     muse_pose_t pose={.mode=mode,.happy=1};muse_avatar_motion_tick(&pose);
-    assert(queued);void (*fn)(void *)=queued;queued=NULL;fn(NULL);
+    /* The persistent shell would block on a notification; drive one session
+     * directly, only when tick's admission actually started it. */
+    if(atomic_load(&s_running))worker_session(NULL);
 }
 int main(int argc,char **argv) {
     assert(argc==2);scenario=atoi(argv[1]);if(scenario==2 || scenario==24 || scenario==28)decode_cost=70000;
@@ -302,14 +314,14 @@ int main(int argc,char **argv) {
     if(scenario==14) {
         /* The upload begins on its own task while the clip plays: it stops the clip, stages, and the clip stays
          * stopped while installing. */
-        muse_pose_t pose={.mode=mode,.happy=1};muse_avatar_motion_tick(&pose);assert(queued);
+        muse_pose_t pose={.mode=mode,.happy=1};muse_avatar_motion_tick(&pose);assert(atomic_load(&s_running));
         pthread_t t;assert(!pthread_create(&t,NULL,worker_main,NULL));worker_thread=t;atomic_store(&worker_go,true);
         while(atomic_load(&s_frames)<3)nap();
         assert(heap_caps_get_free_size(0)<700*1024+RESERVE);   /* playing: no room yet */
         assert(muse_avatar_motion_install_begin(700*1024));
         pthread_join(t,NULL);
         assert(!atomic_load(&s_running) && atomic_load(&s_installing) && !atomic_load(&s_yields));
-        muse_pose_t idle={.mode=MUSE_MODE_IDLE,.happy=1};muse_avatar_motion_tick(&idle);assert(!queued);
+        muse_pose_t idle={.mode=MUSE_MODE_IDLE,.happy=1};muse_avatar_motion_tick(&idle);assert(!atomic_load(&s_running));
         muse_avatar_motion_install_abort();assert(!atomic_load(&s_installing));
         muse_avatar_motion_enable(false);assert(!allocations);
         puts("PASS upload stops a playing clip");return 0;
@@ -396,17 +408,17 @@ int main(int argc,char **argv) {
         phase=3;
         free_sram=48*1024-1;
         muse_avatar_motion_tick(&pose);
-        assert(!queued && !atomic_load(&s_failed));
+        assert(!atomic_load(&s_running) && !atomic_load(&s_failed));
         free_sram=54*1024;
         muse_avatar_motion_tick(&pose);
-        assert(!queued);
+        assert(!atomic_load(&s_running));
         clock_us+=1000001;
         muse_avatar_motion_tick(&pose);
-        assert(queued && free_sram<48*1024);
+        assert(atomic_load(&s_running));
 
         /* Another task can consume SRAM between admission and decode. */
         free_sram=40*1024-1;
-        void (*fn)(void *)=queued;queued=NULL;fn(NULL);
+        worker_session(NULL);
         assert(opens==1 && s_frame && !atomic_load(&s_failed));
         free_sram=54*1024;
         assert(atomic_load(&s_retry_after)>clock_us);
@@ -418,7 +430,7 @@ int main(int argc,char **argv) {
         assert(s_frame && s_frame->view.revision==frozen_revision && atomic_load(&s_loaded)==0);
         const muse_avatar_image_t *held=muse_avatar_motion_acquire();assert(held==&s_frame->view);muse_avatar_release(held);
         if(scenario==3 || scenario==5 || scenario==27) {
-            muse_pose_t voice={.mode=(scenario==3 || scenario==27)?MUSE_MODE_SPEAKING:MUSE_MODE_IDLE};muse_avatar_motion_tick(&voice);assert(!queued && s_frame);
+            muse_pose_t voice={.mode=(scenario==3 || scenario==27)?MUSE_MODE_SPEAKING:MUSE_MODE_IDLE};muse_avatar_motion_tick(&voice);assert(!atomic_load(&s_running) && s_frame);
             atomic_store(&s_installing,false);
             mode=MUSE_MODE_IDLE;phase=3;start_worker();assert(!s_frame && !allocations && opens==closes);
         } else {
@@ -457,9 +469,12 @@ void *heap_caps_malloc(size_t bytes,unsigned caps) {(void)caps;void *p=malloc(by
 void *heap_caps_calloc(size_t n,size_t bytes,unsigned caps) {(void)caps;void *p=calloc(n,bytes);if(p)allocations++;return p;}
 void heap_caps_free(void *p) {if(p){allocations--;free(p);}}
 size_t heap_caps_get_free_size(unsigned caps) {(void)caps;return 64*1024*1024;}
+size_t heap_caps_get_largest_free_block(unsigned caps) {(void)caps;return 64*1024*1024;}
 void vTaskDeleteWithCaps(TaskHandle_t task) {(void)task;}
 BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,int core,unsigned caps) {
-    (void)name;(void)stack;(void)arg;(void)priority;(void)task;(void)core;(void)caps;queued=fn;return pdPASS;
+    (void)name;(void)stack;(void)arg;(void)priority;(void)core;(void)caps;queued=fn;
+    if(task)*task=(TaskHandle_t)1;   /* created once and kept */
+    return pdPASS;
 }
 muse_vdec_t *muse_vdec_open(uint8_t codec,int w,int h) {(void)codec;muse_vdec_t *d=malloc(sizeof(*d));assert(d);d->width=w;d->height=h;return d;}
 void muse_vdec_limit_refs(muse_vdec_t *d,unsigned refs) {(void)d;(void)refs;}
@@ -479,7 +494,7 @@ int main(int argc,char **argv) {
     muse_pose_t pose={.mode=MUSE_MODE_IDLE,.happy=1};
     muse_avatar_motion_tick(&pose);assert(!queued); /* unpaired: nothing starts */
     muse_avatar_motion_bind(source,binding);muse_avatar_motion_tick(&pose);
-    assert(queued);queued(NULL);
+    assert(atomic_load(&s_running));worker_session(NULL);
     /* Never the installed pack: no files access either way. */
     assert(!mounts && !allocations && !atomic_load(&s_running));
     if(valid) assert(decoded>=6 && !atomic_load(&s_failed));
@@ -570,11 +585,11 @@ int main(int argc, char **argv) {
     assert(argc==2);
     const muse_pose_t pose={.mode=MUSE_MODE_IDLE};
     muse_avatar_motion_tick(&pose);
-    assert(queued);queued(NULL);queued=NULL;
+    assert(atomic_load(&s_running));worker_session(NULL);
     assert(!allocations && !s_frame && !atomic_load(&s_running));
     if(atoi(argv[1])) {
         assert(decoded==6 && !atomic_load(&s_failed));
-        muse_avatar_motion_tick(&pose);assert(!queued);
+        muse_avatar_motion_tick(&pose);assert(!atomic_load(&s_running));
     } else assert(!decoded && atomic_load(&s_failed));
     return 0;
 }

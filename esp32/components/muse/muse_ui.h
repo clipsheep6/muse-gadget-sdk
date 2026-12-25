@@ -41,6 +41,21 @@ void muse_ui_app_brightness(int pct);
 
 /* From any task: the face tile is the currently visible tile. */
 bool muse_ui_face_active(void);
+
+/* The single authority for the visible surface. Key dispatch and rendering
+ * read this same state, so a gesture is interpreted by the surface actually
+ * on screen (an overlay included), not by a stale face-tile flag. The topmost
+ * surface wins. */
+typedef enum {
+    MUSE_UI_FACE = 0,      /* the idle face or a turn */
+    MUSE_UI_PROVISIONING,  /* the pairing/setup overlay (unpaired) */
+    MUSE_UI_SETTINGS,      /* the product settings overlay */
+    MUSE_UI_CONTROL,       /* the pull-down control bar */
+    MUSE_UI_STATUS,        /* the Status tile */
+    MUSE_UI_PASSCODE,      /* the passcode covers the face */
+    MUSE_UI_MENU,          /* the baseline menu */
+} muse_ui_surface_t;
+muse_ui_surface_t muse_ui_surface(void);
 /* From any task: a vertical volume drag owns the current touch (no hold PTT). */
 bool muse_ui_volume_swiping(void);
 /* From any task, without waiting: the next frame shows the vertical volume

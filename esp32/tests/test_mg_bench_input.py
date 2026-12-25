@@ -194,12 +194,12 @@ int main(void) {
                 out = compile_and_run(self, [h], [], []).strip()
             self.assertEqual(out, want, defs)
 
-    def test_one_slot_any_task_runs_on_the_frame_tick(self) -> None:
-        # muse_ui_run_in_lvgl: a press that reads LVGL's objects waits for the
-        # LVGL task's next frame; one at a time (a second is refused, never
-        # queued behind a paused LVGL), and its argument is copied.
+    def test_queued_posts_any_task_run_on_the_frame_tick(self) -> None:
+        # muse_ui_run_in_lvgl: presses that read LVGL's objects wait for the
+        # LVGL task's next frame; a small FIFO ring keeps concurrent posts in
+        # posting order (only a full ring refuses), and arguments are copied.
         ui = (MUSE / "muse_ui.c").read_text()
-        slot = ui[ui.index("static atomic_int s_run_state;"):ui.index("static void run_posted(void)")]
+        slot = ui[ui.index("#define RUN_POST_SLOTS"):ui.index("static void run_posted(void)")]
         slot += function(ui, "static void run_posted(void)\n{")
         harness = """
 #include <stdatomic.h>
@@ -207,22 +207,32 @@ int main(void) {
 #include <stdio.h>
 #include <string.h>
 @SLOT@
-static char got[64]; static int calls;
-static void fn(const char *a) { strcpy(got, a); calls++; }
+static char got[4][64]; static int calls;
+static void fn(const char *a) { strcpy(got[calls % 4], a); calls++; }
 int main(void) {
     char arg[16] = "home.speaker";
     int a = muse_ui_run_in_lvgl(fn, arg);
-    int b = muse_ui_run_in_lvgl(fn, "set.speaker");        /* the slot is taken */
+    int b = muse_ui_run_in_lvgl(fn, "set.speaker");        /* queued behind, not dropped */
     strcpy(arg, "changed");                                 /* copied when posted */
     int before = calls;                                     /* nothing runs before the tick */
     run_posted();
-    char first[64]; strcpy(first, got); int after = calls;
-    int c = muse_ui_run_in_lvgl(fn, "page=x");              /* free again */
+    int after = calls;                                      /* both ran, in posting order */
+    char first[64], second[64];
+    strcpy(first, got[0]); strcpy(second, got[1]);
+    int c = muse_ui_run_in_lvgl(fn, "page=x");
     run_posted(); run_posted();                             /* nothing twice */
+    char third[64]; strcpy(third, got[2]);
     char lng[60]; memset(lng, 'x', 59); lng[59] = 0;
     int d = muse_ui_run_in_lvgl(fn, lng);                   /* too long */
     int e = muse_ui_run_in_lvgl(NULL, "x");
-    printf("%d %d %d %d %d %d %d %d %s %s\\n", a, b, c, d, e, before, after, calls, first, got);
+    int fill[RUN_POST_SLOTS + 1];                           /* capacity, then refusal */
+    for (int i = 0; i <= RUN_POST_SLOTS; i++) fill[i] = muse_ui_run_in_lvgl(fn, "q");
+    run_posted();
+    int f = muse_ui_run_in_lvgl(fn, "after-drain");         /* free again */
+    run_posted();
+    printf("%d %d %d %d %d %d %d %d %s %s %s %d %d %d\\n",
+           a, b, c, d, e, before, after, calls, first, second, third,
+           fill[RUN_POST_SLOTS - 1], fill[RUN_POST_SLOTS], f);
     return 0;
 }
 """.replace("@SLOT@", slot)
@@ -231,7 +241,7 @@ int main(void) {
             h = Path(tmp) / "p.c"
             h.write_text(harness)
             out = compile_and_run(self, [h], [], []).strip()
-        self.assertEqual(out, "1 0 1 0 0 0 1 2 home.speaker page=x")
+        self.assertEqual(out, "1 1 1 0 0 0 2 8 home.speaker set.speaker page=x 1 0 1")
 
 
 if __name__ == "__main__":

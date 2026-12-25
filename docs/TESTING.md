@@ -3,6 +3,11 @@
 验证梯总览见 [DEV_WORKFLOW.md](DEV_WORKFLOW.md) §6。本页给各层的具体跑法与口径。
 **诚实语义贯穿全层：未做不宣称通过；宿主测试绿 ≠ 上机验证。**
 
+**例行验证 vs 按需穷举**：例行验证 = 改动模块的**定向 host 测试** + **双板构建** + **四道内存门禁**。
+穷举/组合/fuzz 型用例（状态机序列全扫、选项全组合等）体量大，**按需跑**——改到相关
+子系统时、或发布前——不进入每次例行验证；跳过它们不算门禁缺失，但改到对应子系统
+而不跑就是发现。
+
 ## 1. host 测试（秒级，纯 C 逻辑）
 
 ```sh
@@ -13,7 +18,7 @@ python3 tests/test_muse_charge_limit.py                # 单个文件
 
 - 每个 `tests/test_*.py` 自带 C harness（`*_harness.c`），用系统 cc 编译后跑，
   不需要 IDF 构建；门禁脚本（`check_*budget*.py` 的 `esp_idf_size` 路径）除外。
-- 产品模块覆盖（87 个 `test_muse_*.py` + 上游 harness）：充电上限状态机
+- 产品模块覆盖（90 个 `test_muse_*.py` + 上游 harness）：充电上限状态机
   （`test_muse_charge_limit.py`）、TTS 策略/Edge/键控（`test_muse_tts_policy.py`、
   `test_muse_tts_edge.py`）、AEC 标定（`test_muse_aec_cal.py`）、反馈引擎、
   显示状态机、按键角色、离线补发、状态栏布局、降级模式 LVGL 锁

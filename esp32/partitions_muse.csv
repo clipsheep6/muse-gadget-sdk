@@ -18,13 +18,13 @@
 # UI, audio and Muse's voice session need more than 2 MB per slot, and NVS also
 # holds Muse settings and BLE bonds, so both are larger. prod_data/prod_bak
 # follow the app slots; these boards have no factory product parameters.
-# apps holds installed WebAssembly apps and files holds the gadget's own files
-# (images and the like, for apps to read), both LittleFS and used only by
-# CONFIG_MUSE_WASM_APPS builds, past everything else so nothing moves. They're
-# in every build's table because an update over the air keeps the table a
-# board has: a board without them keeps installed apps until restart and has
-# no files. Every build wipes them, and mg_queue, when the gadget changes
-# hands (main/owner_data.c).
+# apps holds installed WebAssembly apps (CONFIG_MUSE_WASM_APPS) and files holds
+# the gadget's own files: images for apps to read, and the avatar pack for
+# CONFIG_MUSE_AVATAR_FILE_MOTION (the 216's potato, no WASM apps). Both LittleFS,
+# past everything else so nothing moves. They're in every build's table because
+# an update over the air keeps the table a board has: a board without them keeps
+# installed apps until restart and has no files. Every build wipes them, and
+# mg_queue, when the gadget changes hands (main/owner_data.c).
 # mg_queue holds offline clips for musegadgets BLE audio
 # (CONFIG_MUSE_GADGET_BLE_QUEUE) in the rest of the 16 MB, after files, so
 # nothing above moves: 1856 KB, less a 24-byte header and up to 3 bytes of

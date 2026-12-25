@@ -15,6 +15,7 @@
  */
 /* PDTECH AIDOL badge: single-lane JD9855, independent touch and audio buses. */
 #include <stdlib.h>
+#include <string.h>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -29,6 +30,7 @@
 #include "esp_ldo_regulator.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
@@ -37,7 +39,10 @@
 #include "muse_board.h"
 #include "muse_lcd_touch_read.h"
 #include "muse_mem.h"
+#include "muse_press_order.h"
+#include "muse_restart.h"
 #include "muse_settings.h"
+#include "muse_ui.h"
 
 static const char *TAG = "board";
 
@@ -48,6 +53,21 @@ static const char *TAG = "board";
 #define LCD_BL_CHANNEL LEDC_CHANNEL_1
 #define LCD_BL_TIMER LEDC_TIMER_1
 #define LCD_BL_MAX ((1 << 10) - 1)
+
+/* Across a reset the backlight pad floats on until LEDC is configured (~4 s
+ * into boot), and the JD9855 shows a blue no-signal field meanwhile. Drive the
+ * backlight and panel reset low at the earliest app entry (before app_main's
+ * long init) so the boot/restart gap is dark, not blue. backlight_init and
+ * lcd_new take the pads over later. */
+__attribute__((constructor)) static void aidol_display_early_quiet(void)
+{
+    gpio_reset_pin(LCD_BL_PWM);
+    gpio_set_direction(LCD_BL_PWM, GPIO_MODE_OUTPUT);
+    gpio_set_level(LCD_BL_PWM, 0);
+    gpio_reset_pin(LCD_RST);
+    gpio_set_direction(LCD_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(LCD_RST, 0);
+}
 
 /* The DSI PHY's 2.5 V comes from the P4's LDO VO3. */
 #define DPHY_LDO_CHAN 3
@@ -66,6 +86,7 @@ static const char *TAG = "board";
 #include "s3_216_afe.h"
 #endif
 
+#define TOUCH_RST GPIO_NUM_27
 #define TALK_GPIO GPIO_NUM_47      /* BOOT */
 /* Coin vibration motor: GPIO46 drives an SS8050 low-side switch, active high.
  * A pull-down keeps it off through reset/boot. On/off only; no strength
@@ -138,6 +159,45 @@ static i2c_master_bus_handle_t s_touch_bus;
 static i2c_master_bus_handle_t s_i2c;
 static muse_gpio_button_t s_talk;
 static bool s_bl_ready;
+static esp_lcd_panel_io_handle_t s_touch_io;
+
+/* The DSI chain is torn down at idle screen-off and rebuilt on wake: the P4
+ * DSI PHY has no verified light-sleep retention, so a full stop/re-init is the
+ * safe path. These hold the live handles so display_pause can delete and
+ * lcd_new can recreate them. */
+static esp_ldo_channel_handle_t s_ldo;
+static esp_lcd_dsi_bus_handle_t s_dsi_bus;
+static esp_lcd_panel_io_handle_t s_dbi_io;
+static esp_lcd_panel_handle_t s_panel;
+static lv_display_t *s_disp;
+static uint8_t s_num_fbs;
+static bool s_dsi_down;
+
+/* Deep sleep stops LEDC and the HP GPIO domain: drive backlight, panel reset,
+ * PA and motor to safe levels and latch the pads (a floating backlight pin
+ * can glow and drain the low cell). P4 has no gpio_deep_sleep_hold_en;
+ * gpio_hold_en alone carries through deep sleep on rev>=3. This board is
+ * rev<3 (DIG-399: pads not held across deep sleep), so the driven levels are
+ * the mitigation there; the motor also has an external pull-down. */
+static void sleep_pins_hold(void)
+{
+    muse_board_pin_hold(LCD_BL_PWM, 0);   /* LEDC owns the pad until reset */
+    muse_board_pin_hold(LCD_RST, 0);      /* JD9855 held in reset */
+    muse_board_pin_hold(PA_EN, 0);
+    muse_board_pin_hold(MOTOR_GPIO, 0);
+    gpio_hold_en(LCD_BL_PWM);
+    gpio_hold_en(LCD_RST);
+    gpio_hold_en(PA_EN);
+    gpio_hold_en(MOTOR_GPIO);
+}
+
+static void sleep_pins_release(void)
+{
+    gpio_hold_dis(LCD_BL_PWM);
+    gpio_hold_dis(LCD_RST);
+    gpio_hold_dis(PA_EN);
+    gpio_hold_dis(MOTOR_GPIO);
+}
 
 static esp_err_t init(void)
 {
@@ -148,7 +208,15 @@ static esp_err_t init(void)
      * it. NVS "bright" still wins once the person adjusts; the slider keeps
      * the full 0-100 range. The 216 keeps its own 70 default. */
     muse_settings_set_brightness_default(50);
+    /* Quiet the display before any restart's esp_restart: backlight off and
+     * panel held in reset, so the reset gap is dark instead of the JD9855's
+     * blue no-signal field (the graceful power-off path already does this). */
+    muse_restart_set_pre(sleep_pins_hold);
+    /* Safe pads if preflight sleeps again (also re-latches the last off's
+     * levels); released below when boot continues. */
+    sleep_pins_hold();
     aidol_power_preflight();
+    sleep_pins_release();
     i2c_master_bus_config_t i2c_cfg = {
         .i2c_port = I2C_NUM_1,
         .sda_io_num = I2C_SDA,
@@ -162,6 +230,12 @@ static esp_err_t init(void)
     const gpio_config_t motor = { .pin_bit_mask = 1ULL << MOTOR_GPIO, .mode = GPIO_MODE_OUTPUT };
     ESP_RETURN_ON_ERROR(gpio_config(&motor), TAG, "motor");
     gpio_set_level(MOTOR_GPIO, 0);
+    /* Speaker PA enable, off until muse_audio's anti-pop sequence raises it
+     * (audio_power). The ES8311 is created with pa_pin = GPIO_NUM_NC, so the
+     * driver never drives it; this init holds it low through the supply ramp. */
+    const gpio_config_t pa = { .pin_bit_mask = 1ULL << PA_EN, .mode = GPIO_MODE_OUTPUT };
+    ESP_RETURN_ON_ERROR(gpio_config(&pa), TAG, "PA");
+    gpio_set_level(PA_EN, 0);
 
     i2c_cfg.i2c_port = I2C_NUM_0;
     i2c_cfg.sda_io_num = GPIO_NUM_29;
@@ -214,7 +288,6 @@ static void set_brightness(int pct)
 
 static esp_err_t lcd_new(esp_lcd_panel_handle_t *ret_panel, uint8_t num_fbs)
 {
-    static esp_ldo_channel_handle_t s_ldo;
     const esp_ldo_channel_config_t ldo_cfg = { .chan_id = DPHY_LDO_CHAN, .voltage_mv = DPHY_LDO_MV };
     ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &s_ldo), TAG, "DSI PHY LDO");
 
@@ -229,6 +302,7 @@ static esp_err_t lcd_new(esp_lcd_panel_handle_t *ret_panel, uint8_t num_fbs)
     };
     esp_lcd_dsi_bus_handle_t bus;
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_cfg, &bus), TAG, "DSI bus");
+    s_dsi_bus = bus;
     const esp_lcd_dbi_io_config_t dbi_cfg = {
         .virtual_channel = 0,
         .lcd_cmd_bits = 8,
@@ -236,6 +310,7 @@ static esp_err_t lcd_new(esp_lcd_panel_handle_t *ret_panel, uint8_t num_fbs)
     };
     esp_lcd_panel_io_handle_t io;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi_cfg, &io), TAG, "DSI command IO");
+    s_dbi_io = io;
 
     const esp_lcd_dpi_panel_config_t dpi_cfg = {
         .virtual_channel = 0,
@@ -268,9 +343,29 @@ static esp_err_t lcd_new(esp_lcd_panel_handle_t *ret_panel, uint8_t num_fbs)
                                                     cmd->data_len), TAG, "JD9855 init");
         if (cmd->delay_ms) vTaskDelay(pdMS_TO_TICKS(cmd->delay_ms));
     }
-    return esp_lcd_panel_init(*ret_panel);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(*ret_panel), TAG, "DPI panel init");
+    /* The DPI scans these PSRAM frame buffers as soon as the panel runs. Fresh
+     * from the heap they hold whatever PSRAM kept (a blue/garbage field) until
+     * LVGL's first flush, so the reboot gap lights that field. Clear them to
+     * black; the backlight is still 0 here, so nothing shows until the UI's
+     * first frame. Covers boot and the display-resume rebuild alike. */
+    void *fb0 = NULL, *fb1 = NULL;
+    esp_err_t fberr = (num_fbs >= 2)
+        ? esp_lcd_dpi_panel_get_frame_buffer(*ret_panel, 2, &fb0, &fb1)
+        : esp_lcd_dpi_panel_get_frame_buffer(*ret_panel, 1, &fb0);
+    if (fberr == ESP_OK) {
+        const size_t fb_bytes = (size_t)LCD_W * LCD_H * 2;   /* RGB565 */
+        if (fb0) memset(fb0, 0, fb_bytes);
+        if (fb1) memset(fb1, 0, fb_bytes);
+    }
+    return ESP_OK;
 }
 
+/* Cover-the-screen screen-off (experimental static contact): the shared read,
+ * then the cover detector on the same single-point frame. A point held truly
+ * still for ~1 s on the idle face asks the input task to sleep; the guards run
+ * there (no turn/call, no overlay, not provisioning, no swipe). A resting finger
+ * can trigger it, so it is logged when it fires. */
 static lv_indev_t *touch_start(lv_display_t *disp)
 {
     esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_CST816S_CONFIG();
@@ -280,7 +375,7 @@ static lv_indev_t *touch_start(lv_display_t *disp)
     const esp_lcd_touch_config_t tc = {
         .x_max = LCD_W,
         .y_max = LCD_H,
-        .rst_gpio_num = GPIO_NUM_27,
+        .rst_gpio_num = TOUCH_RST,
         .int_gpio_num = GPIO_NUM_NC,
     };
     if (esp_lcd_new_panel_io_i2c(s_touch_bus, &io_cfg, &io) != ESP_OK
@@ -289,8 +384,9 @@ static lv_indev_t *touch_start(lv_display_t *disp)
         if (io) esp_lcd_panel_io_del(io);
         return NULL;
     }
+    s_touch_io = io;
     esp_lv_adapter_touch_config_t ic = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, tp);
-    ic.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
+    ic.callbacks.custom_touch_read = muse_lcd_touch_read;   /* cover removed (low value): plain panel read */
     return esp_lv_adapter_register_touch(&ic);
 }
 
@@ -315,6 +411,9 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!disp) {
         return NULL;
     }
+    s_panel = panel;
+    s_disp = disp;
+    s_num_fbs = num_fbs;
     *touch = touch_start(disp);
     return esp_lv_adapter_start() == ESP_OK ? disp : NULL;
 }
@@ -322,6 +421,107 @@ static lv_display_t *display_start(lv_indev_t **touch)
 static bool display_lock(int timeout_ms)
 {
     return esp_lv_adapter_lock(timeout_ms) == ESP_OK;
+}
+
+/* The CST816S driver has no sleep API: reg 0xA5=0x03 sleeps the controller
+ * and only a reset pulse wakes it. The adapter task is paused while the
+ * display is down, so no touch read races the sleep. */
+static void touch_pause(bool pause)
+{
+    if (!s_touch_io) {
+        return;
+    }
+    if (pause) {
+        const uint8_t sleep_cmd = 0x03;
+        esp_err_t err = esp_lcd_panel_io_tx_param(s_touch_io, 0xA5, &sleep_cmd, 1);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "touch sleep: %s", esp_err_to_name(err));
+        }
+    } else {
+        gpio_set_level(TOUCH_RST, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(TOUCH_RST, 1);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+/* Idle screen-off is a real light sleep here. The P4 DSI PHY has no verified
+ * retention across light sleep, so pause tears the whole chain down (DPI
+ * panel, command IO, DSI bus, PHY LDO) once the adapter has detached it and
+ * drained its flushes; resume rebuilds it with lcd_new (the same JD9855 reset
+ * + init as boot) and rebinds the preserved LVGL display, which redraws. The
+ * backlight stays 0 through the rebuild; the UI's wake frame restores it. */
+static void display_pause(bool pause)
+{
+    if (pause) {
+        set_brightness(0);
+        touch_pause(true);
+        if (!s_disp) {
+            return;
+        }
+        esp_err_t err = esp_lv_adapter_sleep_prepare();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "display pause: sleep_prepare %s, retry", esp_err_to_name(err));
+            err = esp_lv_adapter_sleep_prepare();
+        }
+        if (err != ESP_OK) {
+            /* The DSI PHY has no retention across light sleep, so a panel kept
+             * live would wake undefined (UX review E1). The screen is dark (no
+             * flushes): tear the chain down anyway and let resume rebuild it. */
+            ESP_LOGW(TAG, "display pause: sleep_prepare %s, teardown for safe sleep",
+                     esp_err_to_name(err));
+        }
+        if (s_panel) { esp_lcd_panel_del(s_panel); s_panel = NULL; }
+        if (s_dbi_io) { esp_lcd_panel_io_del(s_dbi_io); s_dbi_io = NULL; }
+        if (s_dsi_bus) { esp_lcd_del_dsi_bus(s_dsi_bus); s_dsi_bus = NULL; }
+        if (s_ldo) { esp_ldo_release_channel(s_ldo); s_ldo = NULL; }
+        s_dsi_down = true;
+    } else {
+        touch_pause(false);
+        if (!s_dsi_down) {
+            esp_lv_adapter_resume();   /* pause never tore the panel down */
+            return;
+        }
+        esp_lcd_panel_handle_t panel = NULL;
+        esp_err_t err = lcd_new(&panel, s_num_fbs);
+        if (err != ESP_OK) {
+            /* lcd_new returns on its first error but leaves earlier handles
+             * installed; a still-installed DSI bus fails every later rebuild
+             * (UX review R1). Roll back whatever it got so the next resume can
+             * retry cleanly; s_dsi_down stays true. */
+            ESP_LOGE(TAG, "display resume: lcd_new %s (rollback for retry)", esp_err_to_name(err));
+            if (panel) { esp_lcd_panel_del(panel); }
+            if (s_dbi_io) { esp_lcd_panel_io_del(s_dbi_io); s_dbi_io = NULL; }
+            if (s_dsi_bus) { esp_lcd_del_dsi_bus(s_dsi_bus); s_dsi_bus = NULL; }
+            if (s_ldo) { esp_ldo_release_channel(s_ldo); s_ldo = NULL; }
+            return;
+        }
+        s_panel = panel;
+        err = esp_lv_adapter_sleep_recover(s_disp, panel, NULL);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "display resume: sleep_recover %s, retry", esp_err_to_name(err));
+            err = esp_lv_adapter_sleep_recover(s_disp, panel, NULL);
+        }
+        if (err != ESP_OK) {
+            /* Don't clear s_dsi_down with LVGL unbound: it would flush to a panel
+             * the adapter never reattached (UX review E2). Drop this panel and
+             * leave the chain down so the next resume rebuilds it cleanly. */
+            ESP_LOGE(TAG, "display resume: sleep_recover %s (retry rebuild)", esp_err_to_name(err));
+            esp_lcd_panel_del(panel);
+            s_panel = NULL;
+            return;
+        }
+        s_dsi_down = false;
+    }
+}
+
+/* The mode key (GPIO47) is the wake source: level GPIO wake works on it in
+ * light sleep. It is outside the P4's RTC deep-sleep pads (GPIO0-15), so no
+ * key can wake deep sleep — idle must stay a light sleep, never drain to the
+ * low-battery deep-sleep dead end. */
+static void wait_buttons(int timeout_ms)
+{
+    muse_gpio_buttons_wait((muse_gpio_button_t *const[]){ &s_talk }, 1, timeout_ms);
 }
 
 i2c_master_bus_handle_t aidol_codec_bus(void)
@@ -383,7 +583,7 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
         .ctrl_if = dac_ctrl,
         .gpio_if = gpio_if,
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = PA_EN,
+        .pa_pin = GPIO_NUM_NC,   /* audio_power owns the PA (anti-pop), not the driver's open/close */
         .use_mclk = true,
         .hw_gain = { .pa_voltage = 5.0, .codec_dac_voltage = 3.3 },
     };
@@ -430,9 +630,17 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
     esp_codec_dev_set_in_gain(mic, db == 33 ? 34.5f : (float)db);
 }
 
+/* Speaker PA (PA_EN, active high). muse_audio's anti-pop sequence calls this
+ * on after the DAC settles and off before the codecs close; init() holds it
+ * low until then. */
+static void audio_power(bool on)
+{
+    gpio_set_level(PA_EN, on ? 1 : 0);
+}
+
 static unsigned poll_buttons(void)
 {
-    return muse_gpio_button_poll(&s_talk);
+    return muse_input_press_seen_for(muse_gpio_button_poll(&s_talk));
 }
 
 static TimerHandle_t s_buzz_timer;
@@ -475,7 +683,17 @@ static esp_err_t sleep_board(void)
     set_brightness(0);
     gpio_set_level(PA_EN, 0);
     gpio_set_level(MOTOR_GPIO, 0);
+    sleep_pins_hold();
     return aidol_power_off();
+}
+
+static esp_err_t sleep_board_low_battery(void)
+{
+    set_brightness(0);
+    gpio_set_level(PA_EN, 0);
+    gpio_set_level(MOTOR_GPIO, 0);
+    sleep_pins_hold();
+    return aidol_power_off_low_battery();
 }
 
 static const muse_board_t s_board = {
@@ -496,7 +714,15 @@ static const muse_board_t s_board = {
     .display_lock = display_lock,
     .display_unlock = esp_lv_adapter_unlock,
     .set_brightness = set_brightness,
+    .display_pause = display_pause,   /* deep tier (after the dark grace): DSI + backlight off */
+    .no_cpu_light_sleep = true,       /* P4 cannot key-wake from light sleep (GPIO light-sleep wake is
+                                       * ESP32/S2/S3 only; mode key GPIO47 is outside the GPIO0-15 sleep
+                                       * wake pins), and a timer-scan workaround faults the P4 light-sleep
+                                       * wake itself. Deep tier: DSI + backlight + touch off, CPU awake on
+                                       * the button interrupt -> instant, reliable wake. DFS runs only with
+                                       * 80M PSRAM, floored at 90M above the AXI threshold (muse_input.c). */
     .audio_init = audio_init,
+    .audio_power = audio_power,
 #if CONFIG_MUSE_216_AEC_FRONTEND
     .mic_read = s3_216_afe_mic_read,
     .echo_cancelled = s3_216_afe_echo_cancelled,
@@ -506,9 +732,11 @@ static const muse_board_t s_board = {
     .mic_slot = 0,
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,
+    .wait_buttons = wait_buttons,
     .buzz = buzz,
     .read_power = aidol_power_read,
     .power_off = sleep_board,
+    .power_off_low_battery = sleep_board_low_battery,
     .battery_shutdown_mv = AIDOL_POWER_LOW_MV,
 };
 

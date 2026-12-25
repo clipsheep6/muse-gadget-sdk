@@ -40,6 +40,11 @@ bool muse_avatar_motion_playing(void);
  * (the still shows until playback resumes), for a caller whose attempt that
  * frame leaves short of room. True if there was one. */
 bool muse_avatar_motion_drop_frame(void);
+/* Conservative internal-heap fragmentation relief: stop playback, release the
+ * kept frame and the decoder's small internal blocks, and hold admission off
+ * briefly so the heap can coalesce. Skipped while voice is busy (never sheds
+ * call/audio state). True if something was released. */
+bool muse_avatar_motion_shed(void);
 void muse_avatar_motion_status(void);
 void muse_avatar_motion_seen(uint32_t revision);
 bool muse_avatar_motion_preview(unsigned clip);

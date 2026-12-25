@@ -847,8 +847,14 @@ static void send_bands(void *arg)
         xQueueReceive(s_bands, &b, portMAX_DELAY);
         if (!b.data) {
             SEND_AT("running a job");
-            if (wire_idle(0)) {
+            /* The first look absorbs a lost piece's recovery (piece_lost puts
+             * the buffers back) and returns false; the second then runs the
+             * job. A job silently skipped here once left the 216's boot
+             * display-on (0x29) unsent: panel permanently dark. */
+            if (wire_idle(0) || wire_idle(0)) {
                 s_call(s_call_arg);
+            } else {
+                ESP_LOGW(TAG, "job skipped: the wire never went idle");
             }
             xSemaphoreGive(s_call_done);
             continue;

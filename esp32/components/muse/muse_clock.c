@@ -59,7 +59,9 @@ static sntp_sync_status_t s_last_sync;   /* SNTP_SYNC_STATUS_RESET at boot */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* The board's RTC keeps the last set time across power cycles (216 PCF85063;
- * NULL hooks: software clock only). Rare calls: a set, an NTP sync edge. */
+ * NULL hooks: software clock only). Rare calls: a set, an NTP sync edge, the
+ * daily refresh. */
+static int64_t s_rtc_held_s;   /* system time of the last RTC write attempt */
 static void rtc_hold(void)
 {
     if (!muse_board || !muse_board->rtc_write) {
@@ -70,6 +72,7 @@ static void rtc_hold(void)
     if (tv.tv_sec < VALID_AFTER) {
         return;
     }
+    s_rtc_held_s = tv.tv_sec;   /* a failing write retries on the cadence, not every poll */
     esp_err_t err = muse_board->rtc_write((int64_t)tv.tv_sec * 1000);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "RTC write failed (%s): time held in software only", esp_err_to_name(err));
@@ -229,12 +232,17 @@ void muse_clock_poll(void)
     sntp_sync_status_t st = sntp_get_sync_status();
     bool edge = st == SNTP_SYNC_STATUS_COMPLETED && s_last_sync != SNTP_SYNC_STATUS_COMPLETED;
     s_last_sync = st;
-    if (!edge) {
-        return;
-    }
     struct timeval tv;
     gettimeofday(&tv, NULL);
     if (tv.tv_sec < VALID_AFTER) {
+        return;
+    }
+    if (!edge) {
+        /* No further edge comes between the hourly polls: refresh the RTC
+         * daily so its crystal drift (~1.7 s/day) doesn't accumulate. */
+        if (st == SNTP_SYNC_STATUS_COMPLETED && tv.tv_sec - s_rtc_held_s >= 86400) {
+            rtc_hold();
+        }
         return;
     }
     portENTER_CRITICAL(&s_mux);

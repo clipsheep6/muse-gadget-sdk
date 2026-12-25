@@ -195,7 +195,8 @@ class MuseChatHostTest(unittest.TestCase):
             self.skipTest("C++ compiler unavailable")
         chat = CHAT.read_text()
         host_decl = next(line for line in chat.splitlines()
-                         if line.startswith("static char s_host["))
+                         if "static char s_host[" in line)
+        host_decl = host_decl.replace("EXT_RAM_BSS_ATTR ", "", 1)
         source = (HARNESS
                   .replace("@HOST_DECL@", host_decl)
                   .replace("@FORGET_VM@", function_source(chat, "static void forget_vm(void)"))

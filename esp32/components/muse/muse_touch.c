@@ -223,20 +223,23 @@ void muse_touch_poll(void)
     lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
     uint32_t seq = muse_link_prompt_seq();
     /* Degraded mode (muse_lvgl_hold gave up pausing): LVGL may still run and read
-     * touch itself. Take a bounded display lock around the controller read so the
-     * adapter's gesture-state write can't race the LVGL worker; skip when busy. */
+     * touch itself. Hold a bounded display lock across the controller read AND the
+     * sample handling: the adapter's read writes its gesture state, and user_touch/
+     * feed touch state read_cb shares (s_user_down, s_held, the sink) and read LVGL
+     * objects (shareable). Skip when busy. */
     if (!muse_board->display_lock(100)) {
         return;
     }
     s_board_read(s_indev, &d);
-    muse_board->display_unlock();
     user_touch(d.state == LV_INDEV_STATE_PRESSED);
     muse_input_touch_sample(d.state == LV_INDEV_STATE_PRESSED, seq);
     if (passcode_owns()) {
         hold_back();
+        muse_board->display_unlock();
         return;   /* the lock or a keypad is taking the screen back from the video view */
     }
     feed(&d);
+    muse_board->display_unlock();
 }
 
 typedef struct {

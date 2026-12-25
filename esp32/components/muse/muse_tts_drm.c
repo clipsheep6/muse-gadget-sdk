@@ -105,8 +105,9 @@ static void rounds(uint32_t *st, const uint32_t *w, int lo, const uint32_t *cons
 
 /* The hardened SHA-256 of data (>= 7 bytes). The first block carries a 57-byte
  * zero prefix then data[:7]; its compression uses ST/SCHED and the adjustments.
- * Later blocks are standard. length field counts the 57-byte prefix. */
-static void drm_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+ * Later blocks are standard. length field counts the 57-byte prefix. False on
+ * allocation failure (out untouched). */
+static bool drm_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     uint32_t w[64];
     memset(w, 0, 14 * sizeof(uint32_t));
     w[14] = ((uint32_t)data[0] << 16) | ((uint32_t)data[1] << 8) | data[2];
@@ -137,7 +138,7 @@ static void drm_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     size_t zeros = (size_t)rem;
     size_t tail_len = n + 1 + zeros + 8;
     uint8_t *tail = malloc(tail_len);
-    if (!tail) { memset(out, 0, 32); return; }
+    if (!tail) { return false; }
     memcpy(tail, data + 7, n);
     tail[n] = 0x80;
     memset(tail + n + 1, 0, zeros);
@@ -158,10 +159,12 @@ static void drm_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
         out[4 * i + 2] = (uint8_t)(st[i] >> 8);
         out[4 * i + 3] = (uint8_t)st[i];
     }
+    return true;
 }
 
-/* CS64 digest words over data, keyed by the first 8 bytes of its SHA digest. */
-static void cs64(const uint8_t *data, size_t len, const uint8_t digest[32], uint32_t out[2]) {
+/* CS64 digest words over data, keyed by the first 8 bytes of its SHA digest.
+ * False on allocation failure (out untouched). */
+static bool cs64(const uint8_t *data, size_t len, const uint8_t digest[32], uint32_t out[2]) {
     uint32_t key_a = ld_le32(digest) | 1u;
     uint32_t key_b = ld_le32(digest + 4) | 1u;
     uint32_t factors[2] = { key_a * CS_FACTOR, key_b * CS_FACTOR };
@@ -172,7 +175,7 @@ static void cs64(const uint8_t *data, size_t len, const uint8_t digest[32], uint
     size_t total = 14 + nwords;
     uint32_t *terms = malloc(total * sizeof(uint32_t));
     uint32_t *offsets = malloc(total * sizeof(uint32_t));
-    if (!terms || !offsets) { free(terms); free(offsets); out[0] = out[1] = 0; return; }
+    if (!terms || !offsets) { free(terms); free(offsets); return false; }
     for (int i = 0; i < 14; i++) {
         terms[i] = CS_COEF[i][0] * factors[i % 2];
         offsets[i] = CS_COEF[i][1];
@@ -218,6 +221,7 @@ static void cs64(const uint8_t *data, size_t len, const uint8_t digest[32], uint
     free(offsets);
     out[0] = swap_last ^ state;
     out[1] = swap_acc ^ acc;
+    return true;
 }
 
 static void hex_upper(const uint8_t *bytes, size_t n, char *out) {
@@ -228,16 +232,20 @@ static void hex_upper(const uint8_t *bytes, size_t n, char *out) {
     }
 }
 
-void muse_tts_drm_token(uint64_t unix_s, char *out) {
+bool muse_tts_drm_token(uint64_t unix_s, char *out) {
     uint64_t ticks = unix_s + WIN_EPOCH;
     ticks -= ticks % 300;
     ticks *= 10000000ULL;
     char data[64];
     int n = snprintf(data, sizeof data, "%llu%s", (unsigned long long)ticks, TRUSTED_CLIENT_TOKEN);
     uint8_t digest[32];
-    drm_sha256((const uint8_t *)data, (size_t)n, digest);
+    if (!drm_sha256((const uint8_t *)data, (size_t)n, digest)) {
+        return false;
+    }
     uint32_t cs[2];
-    cs64((const uint8_t *)data, (size_t)n, digest, cs);
+    if (!cs64((const uint8_t *)data, (size_t)n, digest, cs)) {
+        return false;
+    }
     uint8_t cs_bytes[8];
     for (int i = 0; i < 4; i++) {
         cs_bytes[i] = (uint8_t)(cs[0] >> (8 * i));        /* little-endian */
@@ -247,4 +255,5 @@ void muse_tts_drm_token(uint64_t unix_s, char *out) {
     out[16] = '-';
     hex_upper(digest, 32, out + 17);      /* 64 hex */
     out[81] = '\0';
+    return true;
 }

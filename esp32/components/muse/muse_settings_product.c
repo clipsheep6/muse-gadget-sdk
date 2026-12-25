@@ -324,6 +324,28 @@ static void size_card(lv_event_t *e)
     if (h != lv_obj_get_height(card)) lv_obj_set_height(card, h);
 }
 
+/* A faint accent outline on press: one shared transition for every tappable
+ * card. Outline (not border) keeps the row layout untouched and has no blur;
+ * it fades in only while pressed, so nothing draws at rest. No scale transform:
+ * a scaled card in the scrolling list needs its own render layer and stutters
+ * the scroll. */
+static void press_glow(lv_obj_t *o)
+{
+    static const lv_style_prop_t props[] = { LV_STYLE_OUTLINE_OPA, 0 };
+    static lv_style_transition_dsc_t tr;
+    static bool ready;
+    if (!ready) {
+        lv_style_transition_dsc_init(&tr, props, lv_anim_path_ease_out, 120, 0, NULL);
+        ready = true;
+    }
+    lv_obj_set_style_transition(o, &tr, 0);
+    lv_obj_set_style_outline_width(o, 1, 0);
+    lv_obj_set_style_outline_pad(o, 0, 0);
+    lv_obj_set_style_outline_color(o, lv_color_hex(MUSE_UI_COL_ACCENT), 0);
+    lv_obj_set_style_outline_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_outline_opa(o, LV_OPA_40, LV_STATE_PRESSED);
+}
+
 static lv_obj_t *card_new(bool clickable)
 {
     lv_obj_t *c = lv_obj_create(s_list);
@@ -346,6 +368,7 @@ static lv_obj_t *card_new(bool clickable)
     if (clickable) {
         lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_style_bg_color(c, lv_color_hex(MUSE_UI_COL_PRESSED), LV_STATE_PRESSED);
+        press_glow(c);
     }
     return c;
 }
@@ -423,6 +446,10 @@ static void version_value_compact(lv_obj_t *v)
     char buf[40];   /* esp_app_desc version holds 31 chars + ".." + NUL */
     strlcpy(buf, lv_label_get_text(v), sizeof buf);
     size_t n = strlen(buf);
+    if (n > sizeof(buf) - 3) {
+        n = sizeof(buf) - 3;   /* the ".." and NUL the loop writes stay in bounds */
+        buf[n] = '\0';
+    }
     lv_point_t sz;
     lv_text_get_size(&sz, buf, f, 0, ls, max_w, LV_TEXT_FLAG_NONE);
     while (sz.y > max_h && n > 1) {
@@ -697,6 +724,13 @@ static void on_fallback_choice(lv_event_t *e)
     nav(PG_SOUNDVOICE, CH_NONE);
 }
 
+static void on_autofb_sw(lv_event_t *e)
+{
+    if (s_updating) return;
+    bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    muse_tts_policy_set_autofb(on);   /* the policy persists it (NVS "autofb") */
+}
+
 static void on_ack_notice(lv_event_t *e)
 {
     (void)e;
@@ -774,15 +808,19 @@ static lv_obj_t *s_earcon_val;
 static void on_vol_change(lv_event_t *e)
 {
     if (s_updating) return;
-    int v = lv_slider_get_value(lv_event_get_target(e));
+    lv_obj_t *sl = lv_event_get_target(e);
+    int v = muse_settings_volume_clamp(lv_slider_get_value(sl));   /* the bar's clamp, shared */
     muse_audio_set_volume(v);            /* codec now; NVS on release */
     muse_ui_show_volume_hint(v);
     lv_label_set_text_fmt(s_vol_val, "%d%%", v);
+    s_updating = true;
+    lv_slider_set_value(sl, v, LV_ANIM_OFF);   /* the knob shows the applied step, as the bar's */
+    s_updating = false;
 }
 
 static void on_vol_release(lv_event_t *e)
 {
-    int v = lv_slider_get_value(lv_event_get_target(e));
+    int v = muse_settings_volume_clamp(lv_slider_get_value(lv_event_get_target(e)));
     bool on = muse_settings_speaker_on();
     if (v == 0 && on) {
         muse_settings_set_speaker_on(false);   /* 0 = mute: replies turn to text (FR-16) */
@@ -837,7 +875,7 @@ static void build_soundvoice(void)
         return;
     }
 #endif
-    slider_row("Reply volume", 0, 100, muse_settings_volume(), on_vol_change, on_vol_release, &s_vol_val);
+    slider_row("Reply volume", 0, MUSE_VOL_MAX_PCT, muse_settings_volume(), on_vol_change, on_vol_release, &s_vol_val);
 #if CONFIG_MUSE_TTS_POLICY
     muse_tts_mode_t mode = muse_tts_policy_mode();
     row_new("Voice mode", mode_value(mode), on_open_choice, (void *)(intptr_t)CH_MODE);
@@ -850,6 +888,7 @@ static void build_soundvoice(void)
         if (muse_tts_policy_fallback_engaged()) {
             note_new("Switched to the backup provider after repeated voice failures.");
         }
+        switch_row(T("Auto backup"), muse_tts_policy_autofb_enabled(), true, on_autofb_sw);
     }
     /* A keyed provider without its key stays silent: say so here, the key
      * itself arrives from Phone setup (never typed on the device). */
@@ -865,8 +904,9 @@ static void build_soundvoice(void)
 #if CONFIG_MUSE_FEEDBACK
     slider_row("Earcon volume", 0, 100, muse_feedback_earcon_volume(),
                on_earcon_change, on_earcon_release, &s_earcon_val);
-    switch_row("Silent", muse_feedback_silent(), true, on_silent_sw);
+    switch_row("Silent", muse_feedback_silent_switch(), true, on_silent_sw);
     switch_row("Do not disturb", muse_feedback_dnd(), true, on_dnd_sw);
+    note_new("Silent mutes tones and replies (replies become text); Do not disturb silences notifications only.");
     note_new("Earcon volume 0 silences only the short tones; replies stay audible.");
 #else
     note_new("This build has no feedback tones.");
@@ -1034,8 +1074,9 @@ static void build_display(void)
     switch_row("Account avatar", muse_settings_product_account_avatar(), true, on_account_avatar_sw);
     note_new("On syncs your account avatar; off keeps the built-in one.");
 #endif
-    row_new("On wake", T(DEPTH_NAMES[muse_settings_product_default_depth()]),
-            on_open_choice, (void *)(intptr_t)CH_DEPTH);
+    /* "On wake" depth choice hidden for Phase 1: only full-UI wake ships. The
+     * eyes-free "Display off" option re-returns with the Phase-2 screen-off
+     * journey (see muse_settings_product_default_depth). */
     note_new("The brightness floor keeps the screen readable. Show avatar off hides the face's avatar.");
 }
 
@@ -1059,13 +1100,14 @@ static void build_wake(void)
 {
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     switch_row("Wake word", muse_settings_wakeword_on(), true, on_wake_sw);
-#else
-    switch_row("Wake word", false, false, NULL);
+    note_new("Wake word is off by default.");
 #endif
+    /* No permanently-disabled "Wake word" switch when it is not compiled: it
+     * names a gate the user cannot act on (UX review S7). Vibration still shows
+     * on boards with a motor. */
     if (muse_board && muse_board->buzz) {
         switch_row("Vibration", muse_settings_haptics(), true, on_haptics_sw);
     }
-    note_new("Wake word is off by default.");
 }
 
 /* The Wake group is a dead end on boards with no wake word compiled and no
@@ -1126,6 +1168,7 @@ static void on_pending_revoke(lv_event_t *e)
             nav(PG_NETWORK, CH_PENDING);   /* rebuild: the note is gone */
         } else {
             lv_label_set_text(p->lbl, T("In flight - cannot revoke"));
+            p->armed_us = now;   /* the expiry tick restores the name; another tap retries */
         }
         return;
     }
@@ -1194,7 +1237,7 @@ static void build_network(void)
 
 static const struct { int16_t min; const char *name; } TZS[] = {
     { -480, "UTC-8" }, { -300, "UTC-5" }, { 0, "UTC+0" }, { 60, "UTC+1" },
-    { 120, "UTC+2" }, { 330, "UTC+5:30" }, { 480, "UTC+8 (Beijing/HK)" }, { 540, "UTC+9" }, { 600, "UTC+10" },
+    { 120, "UTC+2" }, { 330, "UTC+5:30" }, { 480, "UTC+8" }, { 540, "UTC+9" }, { 600, "UTC+10" },
 };
 
 static void on_tz_choice(lv_event_t *e)
@@ -1241,14 +1284,19 @@ static void build_about(void)
 
 static void act_restart(void)
 {
+    muse_settings_product_close();   /* leave the overlay so the restart shows on the face, not the armed row */
     muse_restart_soon(MUSE_RESTART_OTHER);
 }
 
 static void act_power_off(void)
 {
-    if (muse_board && muse_board->power_off) {
-        muse_board->power_off();
-    }
+    /* Same graceful path as the console/PWR: end-call request, USB guard
+     * ("Unplug first"), Goodbye caption, MUSE_MODE_OFF. A hard power_off()
+     * here dropped an active call and looked like a crash (UX review S1).
+     * Close the overlay first so the goodbye plays on the face, not behind
+     * the reverted "Power off" row. */
+    muse_settings_product_close();
+    muse_input_request_power_off();
 }
 
 static danger_t s_restart = {
@@ -1370,11 +1418,8 @@ static void build_system(void)
          * and applies once the clock is set. */
         for (size_t i = 0; i < sizeof(TZS) / sizeof(TZS[0]); i++) {
             choice_row(T(TZS[i].name), off == TZS[i].min, true, on_tz_choice, (void *)(intptr_t)i);
-            /* UTC names at auxiliary size on every panel (the version-row
-             * treatment): the long ones wrap at the lifted title size. */
-            lv_obj_t *l = lv_obj_get_child(lv_obj_get_child(s_list, -1), 0);
-            lv_obj_set_style_text_font(l, muse_ui_font(MUSE_UI_FONT_AUX), 0);
-            lv_obj_set_flex_grow(l, 0);
+            /* Short UTC offsets keep the choice's own font on every panel, so
+             * they match the other rows instead of shrinking on the big square. */
         }
         return;
     }
@@ -1392,7 +1437,7 @@ static void build_system(void)
     char buf[24];
     snprintf(buf, sizeof buf, "UTC%+d:%02d", off / 60, abs(off % 60));
     lv_obj_t *tz = row_new("Timezone", buf, on_open_choice, (void *)(intptr_t)CH_TZ);
-    version_value_compact(lv_obj_get_child(tz, 1));   /* child 0 is the name */
+    (void)tz;   /* the short "UTC+8:00" value keeps the row's own font on every panel */
     switch_row("24-hour clock", (flags & 1), true, on_hour24_sw);
     /* No software charge control (AIDOL's TP4057): no row, like Power off. */
     if (muse_board && muse_board->charge_enable) {
@@ -1531,14 +1576,16 @@ static void build_home(void)
         default: val = T(muse_settings_product_mic_off() ? "Mic off" : "Mic on"); break;
         }
         home_row(GROUPS[i].page, GROUPS[i].name, GROUPS[i].icon, val,
-                 GROUPS[i].page == PG_SYSTEM || GROUPS[i].page == PG_NETWORK);
+                 GROUPS[i].page == PG_SYSTEM);   /* only the long version string needs the compact aux value; Network's "Offline"/"Connected" is short and keeps the name's size on every panel */
     }
     if (wake_group_visible()) {
         home_row(PG_WAKE, "Wake", IC_WAKE,
 #if CONFIG_MUSE_WAKEWORD_ENABLE
                  T(muse_settings_wakeword_on() ? "On" : "Off"),
 #else
-                 T("Off"),
+                 /* No wake word compiled: the group controls Vibration, so the
+                  * summary mirrors that switch, not a hardcoded "Off". */
+                 T(muse_settings_haptics() ? "On" : "Off"),
 #endif
                  false);
     }
@@ -2085,8 +2132,11 @@ int muse_settings_product_retention_days(void)
 
 int muse_settings_product_default_depth(void)
 {
-    int d = muse_settings_product_u8("default_depth", 0);
-    return d == 2 ? 2 : 0;   /* Legacy static wake now opens the full UI. */
+    /* Phase 1 ships full-UI wake only. The eyes-free (L0) "Display off" depth is
+     * hidden until the Phase-2 screen-off journey (dim-ring anchor + per-state
+     * feedback + a reliable raise gesture) is designed and built; any stored
+     * value opens the full UI so a past selection cannot strand the user. */
+    return 0;
 }
 
 bool muse_settings_product_avatar_en(void)

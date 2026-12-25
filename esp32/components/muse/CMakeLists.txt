@@ -123,6 +123,9 @@ if(CONFIG_MUSE_ENABLED)
             # Mode B voice replies: provider policy + Settings (FR-01/FR-13).
             list(APPEND srcs "muse_tts_policy.c" "muse_tts_key.c")
         endif()
+        if(CONFIG_MUSE_TTS_EDGE OR CONFIG_MUSE_TTS_AZURE)
+            list(APPEND srcs "muse_tts_stream.c")   # provider-neutral streaming core (PR #326 concept)
+        endif()
         if(CONFIG_MUSE_TTS_EDGE)
             list(APPEND srcs "muse_tts_drm.c" "muse_tts_edge.c")
         endif()
@@ -409,6 +412,17 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_waveshare_s3_lcd_35.c")
     elseif(CONFIG_MUSE_BOARD_OPENGND_SKU01)
         list(APPEND srcs "boards/board_opengnd_sku01.c")
+    endif()
+    if(CONFIG_MUSE_BOARD_WAVESHARE_S3_216 OR CONFIG_MUSE_BOARD_AIDOL_P4)
+        # Cover-the-screen screen-off: the gesture decision (pure C, host-tested by
+        # tests/test_muse_cover.py). The board's touch read feeds it; other boards
+        # build none of it.
+        list(APPEND srcs "muse_cover.c")
+    endif()
+    if(CONFIG_MUSE_DEEP_SLEEP_AFTER_S GREATER 0)
+        # The deep-sleep tier's timing (pure C, host-tested by
+        # tests/test_muse_deepsleep.py). The input task feeds it samples.
+        list(APPEND srcs "muse_deepsleep.c")
     endif()
     if(CONFIG_MUSE_VIDEO OR CONFIG_MUSE_AVATAR_ANIMATIONS)
         list(APPEND srcs "muse_vdec.c")

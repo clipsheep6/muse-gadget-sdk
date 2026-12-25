@@ -44,11 +44,17 @@ typedef struct {int i2c_port,sda_io_num,scl_io_num,lp_source_clk,glitch_ignore_c
 typedef struct {int dev_addr_length,device_address,scl_speed_hz;} i2c_device_config_t;
 typedef struct {int battery_mv,battery_pct;bool unknown,usb,charging;} muse_power_t;
 static int mv=3800, pct=70, error, wake, slept, timer, glitch;
+static uint64_t last_timer;
+static int key_level=1;
+#define RTC_DATA_ATTR
+#define GPIO_MODE_INPUT 1
+#define GPIO_PULLUP_ONLY 2
+static void gpio_set_direction(int g,int m){(void)g;(void)m;}
+static void gpio_set_pull_mode(int g,int m){(void)g;(void)m;}
+static int gpio_get_level(int g){assert(g==47);return key_level;}
 static int wdt_enabled;
-static muse_power_t last;
-static muse_power_t muse_state_power(void){return last;}
 static int esp_sleep_get_wakeup_cause(void){return wake;}
-static int esp_sleep_enable_timer_wakeup(uint64_t t){assert(t==120000000);timer++;return 0;}
+static int esp_sleep_enable_timer_wakeup(uint64_t t){assert(t==3000000||t==120000000);last_timer=t;timer++;return 0;}
 static void esp_deep_sleep_start(void){assert(!wdt_enabled);slept++;}
 static void vTaskDelay(int ms){assert(ms==10||ms==20||ms==50||ms==100);if(ms==50&&glitch)mv=3800;}
 static int i2c_new_master_bus(const i2c_master_bus_config_t *c,void **b){
@@ -93,8 +99,10 @@ int main(void){
     assert(!aidol_power_read(&p) && p.battery_mv==3800 && p.battery_pct==70 && words==2);
     fail_reg=4;assert(aidol_power_read(&p)==7 && p.unknown && p.battery_pct==-1);
     fail_reg=0;zero_burst=0;pct=0;assert(!aidol_power_read(&p) && !p.unknown && !p.battery_pct);
-    mv=0;now+=60000000;aidol_power_preflight();assert(!slept && diagnostics==4);
-    assert(aidol_power_read(&p)==ESP_ERR_INVALID_RESPONSE && p.unknown && diagnostics==4);
+    mv=0;now+=60000000;aidol_power_preflight();assert(!slept && diagnostics==5);
+    /* An implausible sample clears gauge_inited, so this read re-runs the
+     * wake+profile init (its VERSION and CONFIG reads: diagnostics 5 -> 7). */
+    assert(aidol_power_read(&p)==ESP_ERR_INVALID_RESPONSE && p.unknown && diagnostics==7);
     mv=3800;pct=70;
     error=1;aidol_power_preflight();assert(aidol_power_read(&p) && p.unknown);error=0;
     pct=255;assert(aidol_power_read(&p) && p.unknown);pct=4;
@@ -103,8 +111,17 @@ int main(void){
     mv=3300;aidol_power_preflight();assert(slept==1 && timer==1);
     wake=3;mv=3599;aidol_power_preflight();assert(slept==2 && timer==2);
     mv=3600;aidol_power_preflight();assert(slept==2);
-    last.battery_mv=3200;aidol_power_off();assert(timer==3 && slept==3);
-    last.battery_mv=3900;aidol_power_off();assert(timer==3 && slept==4);
+    /* A person's off keeps a 3 s recheck cadence for the first minute and
+     * boots on a held key; a low-battery off keeps 120 s and self-recovers. */
+    aidol_power_off();assert(timer==3 && slept==3 && last_timer==3000000);
+    aidol_power_off();assert(timer==4 && slept==4 && last_timer==3000000);
+    wake=3;mv=3800;key_level=1;
+    for (int i=0;i<19;++i) { aidol_power_preflight(); assert(last_timer==3000000); }
+    aidol_power_preflight();assert(last_timer==120000000);   /* past the fast minute */
+    key_level=0;aidol_power_preflight();assert(slept==24);   /* held key boots */
+    key_level=1;
+    aidol_power_off_low_battery();assert(last_timer==120000000);
+    wake=3;mv=3600;aidol_power_preflight();assert(slept==25); /* charge recovery boots without a key */
 
     /* RTC-WDT supervision of the preflight recheck (d92 item 2): armed and fed
      * for the check, disarmed before a normal boot continues or a deep sleep. */
@@ -129,7 +146,7 @@ class GaugeTest(unittest.TestCase):
     def test_power(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            for header in ['driver/i2c_master.h', 'esp_log.h', 'esp_timer.h', 'esp_sleep.h', 'esp_err.h', 'muse_state.h',
+            for header in ['driver/i2c_master.h', 'driver/gpio.h', 'esp_attr.h', 'esp_log.h', 'esp_timer.h', 'esp_sleep.h', 'esp_err.h', 'muse_state.h',
                            'freertos/FreeRTOS.h', 'freertos/task.h', 'hal/wdt_hal.h', 'soc/rtc.h']:
                 (d/header).parent.mkdir(exist_ok=True)
                 (d/header).touch()

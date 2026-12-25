@@ -29,6 +29,7 @@
 
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "freertos/semphr.h"
 
 #include "muse_tts.h"
 #include "muse_tts_edge.h"
@@ -37,6 +38,13 @@
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call.h"
 #endif
+
+/* ---- FreeRTOS fake: a single-threaded no-op mutex (the policy's s_lock) ---- */
+struct fake_sem { int unused; };
+static struct fake_sem s_sem;
+SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &s_sem; }
+BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t wait) { (void)s; (void)wait; return pdTRUE; }
+BaseType_t xSemaphoreGive(SemaphoreHandle_t s) { (void)s; return pdTRUE; }
 
 /* ---- NVS fake: a few namespaces, a small key table, a write counter ---- */
 
@@ -139,6 +147,7 @@ static int nvs_str_is(const char *key, const char *v)
 /* ---- Edge TTS fake (the failure knobs drive the fallback tests) ---- */
 
 static int s_edge_starts;
+static int s_edge_cancels;
 static char s_edge_text[128];
 char muse_test_edge_voice[64];
 static bool s_edge_fail_start;
@@ -153,7 +162,7 @@ static bool edge_start(const char *text)
 }
 static size_t edge_read(uint8_t *buf, size_t len) { (void)buf; (void)len; return 0; }
 static muse_tts_state_t edge_state(void) { return s_edge_state; }
-static void edge_cancel(void) {}
+static void edge_cancel(void) { s_edge_cancels++; }
 static const muse_tts_provider_t s_edge_ops = {
     .start = edge_start, .read = edge_read, .state = edge_state, .cancel = edge_cancel,
 };
@@ -189,11 +198,12 @@ void muse_voice_call_set_gate(const muse_voice_call_gate_t *gate) { s_call_gate 
 /* ---- a second registered provider (the registry's point) ---- */
 
 static int s_t2_starts;
+static int s_t2_cancels;
 char muse_test_t2_voice[64];
 static bool t2_start(const char *text) { (void)text; s_t2_starts++; return true; }
 static size_t t2_read(uint8_t *buf, size_t len) { (void)buf; (void)len; return 0; }
 static muse_tts_state_t t2_state(void) { return MUSE_TTS_IDLE; }
-static void t2_cancel(void) {}
+static void t2_cancel(void) { s_t2_cancels++; }
 static const muse_tts_provider_t s_t2_ops = {
     .start = t2_start, .read = t2_read, .state = t2_state, .cancel = t2_cancel,
 };
@@ -300,6 +310,7 @@ int main(int argc, char **argv)
         assert(!strcmp(muse_tts_policy_provider_label(1), "Test Two"));
         assert(!muse_tts_policy_register_provider("test2", "Again", &s_t2_ops, NULL, NULL, 0, false));   /* no duplicate */
         muse_tts_policy_set_provider("test2");
+        assert(s_edge_cancels == 1);   /* the switch cancels the superseded provider */
         assert(muse_tts_policy_notice_pending());   /* a new provider re-arms the notice */
         muse_tts_policy_ack_notice();
         muse_tts_policy_set_voice("v2");
@@ -307,6 +318,7 @@ int main(int argc, char **argv)
         assert(s_session_provider->start("hello"));
         assert(s_t2_starts == 1 && s_edge_starts == 0);
         muse_tts_policy_set_provider("edge");
+        assert(s_t2_cancels == 1);   /* and back again cancels test2 */
         muse_tts_policy_ack_notice();
         assert(s_session_provider->start("hello"));
         assert(s_edge_starts == 1 && s_t2_starts == 1);
@@ -410,6 +422,7 @@ int main(int argc, char **argv)
     }
     case 14:   /* start failures switch to the configured fallback, authorization inherited */
         assert(muse_tts_policy_register_provider("test2", "Test Two", &s_t2_ops, t2_set_voice, s_t2_voices, 2, false));
+        muse_tts_policy_set_provider("edge");   /* persist the manual primary the fallback must not lose */
         assert(muse_tts_policy_set_fallback_provider("test2"));
         assert(!muse_tts_policy_set_fallback_provider("nope"));   /* unregistered: refused */
         assert(!strcmp(muse_tts_policy_fallback_provider(), "test2"));
@@ -423,8 +436,9 @@ int main(int argc, char **argv)
         assert(!s_session_provider->start("three"));   /* third failure: the fallback takes over */
         assert(!strcmp(muse_tts_policy_provider(), "test2"));
         assert(muse_tts_policy_fallback_engaged());
+        assert(s_edge_cancels == 1);   /* the auto-switch cancels the failing primary */
         assert(!muse_tts_policy_notice_pending());   /* inherited, no second notice */
-        assert(nvs_str_is("prov", "test2"));
+        assert(nvs_str_is("prov", "edge"));   /* RAM-only switch: the manual primary stays persisted */
         assert(nvs_u8_is("nt_test2", 1));
         assert(s_session_provider->start("hello"));
         assert(s_t2_starts == 1 && s_edge_starts == 0);
@@ -506,6 +520,32 @@ int main(int argc, char **argv)
         assert(!muse_tts_policy_notice_pending());
         assert(s_session_provider->start("hello"));
         assert(s_edge_starts == 1);
+        break;
+    case 18:   /* the auto-fallback toggle gates the switch (default on) */
+        assert(muse_tts_policy_register_provider("test2", "Test Two", &s_t2_ops, t2_set_voice, s_t2_voices, 2, false));
+        assert(muse_tts_policy_set_fallback_provider("test2"));
+        muse_tts_policy_set_provider("edge");
+        muse_tts_policy_ack_notice();
+        assert(muse_tts_policy_autofb_enabled());   /* default on */
+        muse_tts_policy_set_autofb(false);
+        assert(!muse_tts_policy_autofb_enabled());
+        assert(nvs_u8_is("autofb", 0));
+        s_edge_fail_start = true;
+        for (int i = 0; i < 4; i++) assert(!s_session_provider->start("x"));   /* past the streak, off */
+        assert(!strcmp(muse_tts_policy_provider(), "edge"));   /* no switch */
+        assert(!muse_tts_policy_fallback_engaged());
+        assert(s_edge_cancels == 0);   /* the primary was never canceled */
+        muse_tts_policy_set_autofb(true);
+        assert(nvs_u8_is("autofb", 1));
+        muse_tts_policy_set_provider("edge");   /* reset the streak */
+        muse_tts_policy_ack_notice();
+        assert(!s_session_provider->start("a"));
+        assert(!s_session_provider->start("b"));
+        assert(!strcmp(muse_tts_policy_provider(), "edge"));   /* below the streak */
+        assert(!s_session_provider->start("c"));   /* third: on, the fallback takes over */
+        assert(!strcmp(muse_tts_policy_provider(), "test2"));
+        assert(muse_tts_policy_fallback_engaged());
+        assert(nvs_str_is("prov", "edge"));   /* still RAM-only */
         break;
     default:
         assert(!"unknown case");

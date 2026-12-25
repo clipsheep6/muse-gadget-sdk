@@ -18,8 +18,10 @@
  * unverified against the live service). Concurrency mirrors muse_tts_edge.c:
  * the session task calls start/read/state/cancel (non-blocking); a persistent
  * fetch task owns one HTTPS POST at a time; the HTTP client's event handler
- * delivers MP3 into a PSRAM ring. A generation number tags each request so a
- * superseded request's bytes never reach read(). Ring and flags: s_lock. */
+ * delivers MP3 into the shared streaming core's PSRAM ring (muse_tts_stream.c:
+ * bounded queue, producer backpressure, generation cancel, progress watchdog).
+ * A generation number tags each request so a superseded request's bytes never
+ * reach read(). */
 
 #include "muse_tts_azure.h"
 
@@ -32,12 +34,12 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/platform_util.h"
 #include "muse_tts_key.h"
+#include "muse_tts_stream.h"
 
 static const char *TAG = "muse_tts_azure";
 
@@ -47,62 +49,43 @@ static const char *TAG = "muse_tts_azure";
 #define AZURE_STALL_MS 30000
 #endif
 #define VOICE_DEFAULT "zh-CN-XiaoxiaoNeural"
-#define BIT_REQ BIT0
+
+/* The URL host is <region>.tts.speech.microsoft.com and the subscription key
+ * goes to it. region is attacker-influenced (BLE provisioning / console), so
+ * validate against the documented Azure Speech region tokens — an allowlist,
+ * not a charset check: a crafted value like "evil.example/" would otherwise
+ * exfiltrate the paid key to another host. A new region needs a firmware edit. */
+static const char *const s_regions[] = {
+    "eastus", "eastus2", "westus", "westus2", "westus3", "centralus",
+    "northcentralus", "southcentralus", "westcentralus", "canadacentral",
+    "canadaeast", "brazilsouth", "brazilsoutheast", "chilecentral",
+    "mexicocentral", "northeurope", "westeurope", "uksouth", "ukwest",
+    "francecentral", "germanywestcentral", "switzerlandnorth",
+    "switzerlandwest", "norwayeast", "swedencentral", "uaenorth",
+    "southafricanorth", "israelcentral", "italynorth", "polandcentral",
+    "spaincentral", "qatarcentral", "australiaeast", "australiasoutheast",
+    "centralindia", "southindia", "westindia", "japaneast", "japanwest",
+    "koreacentral", "eastasia", "southeastasia", "newzealandnorth",
+};
+
+static bool region_valid(const char *r) {
+    for (size_t i = 0; i < sizeof s_regions / sizeof s_regions[0]; i++) {
+        if (!strcmp(r, s_regions[i])) return true;
+    }
+    return false;
+}
 
 static struct {
-    uint8_t *ring;
-    size_t head, tail, used;
-    char *pending_text;              /* queued request text, owned */
-    uint32_t pending_gen;
-    uint32_t gen;                    /* current generation (start/cancel advance it) */
-    muse_tts_state_t state;
+    muse_tts_stream_t stream;
     char voice[64];
-    bool ready;
 } s_a;
-
-static SemaphoreHandle_t s_lock;
-static EventGroupHandle_t s_eg;
 
 /* One in-flight request, owned by the fetch task; the handler tags every
  * write with gen so stale events are dropped. */
 typedef struct {
     uint32_t gen;
     bool failed;
-    size_t written;                  /* bytes accepted into the ring (stream progress) */
 } azure_req_t;
-
-/* ---- Ring (call under s_lock) ---- */
-
-static void ring_clear(void) { s_a.head = s_a.tail = s_a.used = 0; }
-
-static size_t ring_write(const uint8_t *p, size_t n) {
-    size_t space = RING_CAP - s_a.used;
-    if (n > space) n = space;        /* partial write: the caller waits for room (backpressure) */
-    size_t first = RING_CAP - s_a.head;
-    if (first > n) first = n;
-    memcpy(s_a.ring + s_a.head, p, first);
-    if (n > first) memcpy(s_a.ring, p + first, n - first);
-    s_a.head = (s_a.head + n) % RING_CAP;
-    s_a.used += n;
-    return n;
-}
-
-static size_t ring_read(uint8_t *p, size_t n) {
-    if (n > s_a.used) n = s_a.used;
-    size_t first = RING_CAP - s_a.tail;
-    if (first > n) first = n;
-    memcpy(p, s_a.ring + s_a.tail, first);
-    if (n > first) memcpy(p + first, s_a.ring, n - first);
-    s_a.tail = (s_a.tail + n) % RING_CAP;
-    s_a.used -= n;
-    return n;
-}
-
-static void set_state(uint32_t gen, muse_tts_state_t st) {
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (gen == s_a.gen) s_a.state = st;
-    xSemaphoreGive(s_lock);
-}
 
 /* ---- Request builders ---- */
 
@@ -145,40 +128,19 @@ static char *build_ssml(const char *text, const char *voice) {
 
 static esp_err_t on_http(esp_http_client_event_t *evt) {
     azure_req_t *r = evt->user_data;
-    if (!r || r->gen != s_a.gen) return ESP_FAIL;   /* a superseded request: abort perform */
+    if (!r || r->gen != muse_tts_stream_gen(&s_a.stream)) return ESP_FAIL;   /* a superseded request: abort perform */
     if (evt->event_id == HTTP_EVENT_ERROR) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        xSemaphoreTake(s_a.stream.lock, portMAX_DELAY);
         r->failed = true;
-        xSemaphoreGive(s_lock);
+        xSemaphoreGive(s_a.stream.lock);
+        muse_tts_stream_fail(&s_a.stream, r->gen);
         return ESP_OK;
     }
     if (evt->event_id != HTTP_EVENT_ON_DATA || evt->data_len <= 0) return ESP_OK;
-    /* Backpressure like Edge: wait for ring room rather than drop audio; a
-     * cancel (gen advance) or a reader stalled AZURE_STALL_MS aborts. */
-    size_t done = 0;
-    int idle_ms = 0;
-    while (done < (size_t)evt->data_len) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (r->gen != s_a.gen || r->failed) {
-            xSemaphoreGive(s_lock);
-            return ESP_FAIL;
-        }
-        size_t n = ring_write((const uint8_t *)evt->data + done, (size_t)evt->data_len - done);
-        done += n;
-        r->written += n;
-        xSemaphoreGive(s_lock);
-        if (done >= (size_t)evt->data_len) break;
-        if (n) {
-            idle_ms = 0;
-        } else if ((idle_ms += RING_WAIT_MS) >= AZURE_STALL_MS) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            r->failed = true;
-            xSemaphoreGive(s_lock);
-            return ESP_FAIL;
-        }
-        vTaskDelay(pdMS_TO_TICKS(RING_WAIT_MS));
-    }
-    return ESP_OK;
+    /* Backpressure in the shared core: wait for ring room rather than drop
+     * audio; a cancel (gen advance) or a reader stalled AZURE_STALL_MS aborts. */
+    return muse_tts_stream_write(&s_a.stream, r->gen, (const uint8_t *)evt->data,
+                                 (size_t)evt->data_len, NULL) ? ESP_OK : ESP_FAIL;
 }
 
 /* ---- One request (fetch task context) ---- */
@@ -190,24 +152,29 @@ static void process_request(uint32_t gen, const char *text) {
     if (!have) {
         mbedtls_platform_zeroize(key, sizeof key);
         mbedtls_platform_zeroize(region, sizeof region);
-        if (gen == s_a.gen) {
+        if (gen == muse_tts_stream_gen(&s_a.stream)) {
             ESP_LOGW(TAG, "no API key/region set; speech unavailable");
-            set_state(gen, MUSE_TTS_FAILED);
+            muse_tts_stream_finish(&s_a.stream, gen, false);
         }
         return;
     }
-    if (gen != s_a.gen) goto out;
+    if (gen != muse_tts_stream_gen(&s_a.stream)) goto out;
+    if (!region_valid(region)) {
+        ESP_LOGW(TAG, "unknown Azure region; speech unavailable");
+        muse_tts_stream_finish(&s_a.stream, gen, false);
+        goto out;
+    }
 
     char voice[64];
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    xSemaphoreTake(s_a.stream.lock, portMAX_DELAY);
     memcpy(voice, s_a.voice, sizeof voice);
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_a.stream.lock);
 
     char url[160];
     snprintf(url, sizeof url, "https://%s.tts.speech.microsoft.com/cognitiveservices/v1", region);
     char *ssml = build_ssml(text, voice);
     if (!ssml) {
-        set_state(gen, MUSE_TTS_FAILED);
+        muse_tts_stream_finish(&s_a.stream, gen, false);
         goto out;
     }
 
@@ -224,7 +191,7 @@ static void process_request(uint32_t gen, const char *text) {
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) {
         free(ssml);
-        set_state(gen, MUSE_TTS_FAILED);
+        muse_tts_stream_finish(&s_a.stream, gen, false);
         goto out;
     }
     esp_http_client_set_header(c, "Ocp-Apim-Subscription-Key", key);
@@ -236,10 +203,11 @@ static void process_request(uint32_t gen, const char *text) {
     int status = esp_http_client_get_status_code(c);
     esp_http_client_cleanup(c);
     free(ssml);
-    if (gen != s_a.gen) goto out;
-    bool ok = err == ESP_OK && status == 200 && !r.failed && r.written > 0;
+    if (gen != muse_tts_stream_gen(&s_a.stream)) goto out;
+    bool ok = err == ESP_OK && status == 200 && !r.failed &&
+              !muse_tts_stream_failed(&s_a.stream, gen) && muse_tts_stream_written(&s_a.stream) > 0;
     if (!ok) ESP_LOGW(TAG, "synthesis failed (err %d, status %d)", (int)err, status);
-    set_state(gen, ok ? MUSE_TTS_DONE : MUSE_TTS_FAILED);
+    muse_tts_stream_finish(&s_a.stream, gen, ok);
 out:
     mbedtls_platform_zeroize(key, sizeof key);
     mbedtls_platform_zeroize(region, sizeof region);
@@ -248,14 +216,10 @@ out:
 static void fetch_task(void *arg) {
     (void)arg;
     for (;;) {
-        xEventGroupWaitBits(s_eg, BIT_REQ, pdTRUE, pdFALSE, portMAX_DELAY);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        char *text = s_a.pending_text;
-        uint32_t gen = s_a.pending_gen;
-        bool take = text && gen == s_a.gen && s_a.state == MUSE_TTS_RUNNING;
-        if (take) s_a.pending_text = NULL;
-        xSemaphoreGive(s_lock);
-        if (!take) continue;
+        muse_tts_stream_wait(&s_a.stream);
+        uint32_t gen;
+        char *text = muse_tts_stream_take(&s_a.stream, &gen);
+        if (!text) continue;
         process_request(gen, text);
         free(text);
     }
@@ -264,46 +228,21 @@ static void fetch_task(void *arg) {
 /* ---- Provider interface (session task, non-blocking) ---- */
 
 static bool azure_start(const char *text) {
-    if (!s_a.ready || !text || !text[0]) return false;
+    if (!s_a.stream.ready || !text || !text[0]) return false;
     if (!muse_tts_key_present("azure") || !muse_tts_region_present("azure")) return false;
-    size_t n = strlen(text) + 1;
-    char *copy = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!copy) return false;
-    memcpy(copy, text, n);
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_a.gen++;
-    free(s_a.pending_text);
-    s_a.pending_text = copy;
-    s_a.pending_gen = s_a.gen;
-    s_a.state = MUSE_TTS_RUNNING;
-    ring_clear();
-    xSemaphoreGive(s_lock);
-    xEventGroupSetBits(s_eg, BIT_REQ);
-    return true;
+    return muse_tts_stream_start(&s_a.stream, text);
 }
 
 static size_t azure_read(uint8_t *buf, size_t len) {
-    if (!s_a.ready || !buf || !len) return 0;
-    if (xSemaphoreTake(s_lock, 0) != pdTRUE) return 0;
-    size_t n = ring_read(buf, len);
-    xSemaphoreGive(s_lock);
-    return n;
+    return muse_tts_stream_read(&s_a.stream, buf, len);
 }
 
 static muse_tts_state_t azure_state(void) {
-    return s_a.state;   /* aligned word read; written under s_lock */
+    return muse_tts_stream_state(&s_a.stream);
 }
 
 static void azure_cancel(void) {
-    if (!s_a.ready) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_a.gen++;
-    s_a.state = MUSE_TTS_IDLE;
-    free(s_a.pending_text);
-    s_a.pending_text = NULL;
-    ring_clear();
-    xSemaphoreGive(s_lock);
-    xEventGroupSetBits(s_eg, BIT_REQ);   /* wake the fetch task; the next event aborts perform */
+    muse_tts_stream_cancel(&s_a.stream);
 }
 
 static const muse_tts_provider_t s_provider = {
@@ -341,24 +280,20 @@ const muse_tts_voice_t *muse_tts_azure_voices(size_t *n) {
 }
 
 void muse_tts_azure_set_voice(const char *voice) {
-    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_a.stream.lock) xSemaphoreTake(s_a.stream.lock, portMAX_DELAY);
     if (!voice || !voice[0]) {
         strcpy(s_a.voice, VOICE_DEFAULT);
     } else {
         strncpy(s_a.voice, voice, sizeof s_a.voice - 1);
         s_a.voice[sizeof s_a.voice - 1] = '\0';
     }
-    if (s_lock) xSemaphoreGive(s_lock);
+    if (s_a.stream.lock) xSemaphoreGive(s_a.stream.lock);
 }
 
 void muse_tts_azure_init(void) {
-    if (s_a.ready) return;
+    if (s_a.stream.ready) return;
     strcpy(s_a.voice, VOICE_DEFAULT);
-    s_a.state = MUSE_TTS_IDLE;
-    s_lock = xSemaphoreCreateMutex();
-    s_eg = xEventGroupCreate();
-    s_a.ring = heap_caps_malloc(RING_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_lock || !s_eg || !s_a.ring) {
+    if (!muse_tts_stream_init(&s_a.stream, RING_CAP, AZURE_STALL_MS, RING_WAIT_MS)) {
         ESP_LOGE(TAG, "init failed: no ring/lock (speech stays off)");
         return;
     }
@@ -367,6 +302,6 @@ void muse_tts_azure_init(void) {
         ESP_LOGE(TAG, "init failed: no fetch task");
         return;
     }
-    s_a.ready = true;
+    s_a.stream.ready = true;
     ESP_LOGI(TAG, "ready (keyed; ring %u B PSRAM)", (unsigned)RING_CAP);
 }

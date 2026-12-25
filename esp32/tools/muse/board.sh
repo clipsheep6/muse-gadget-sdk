@@ -181,6 +181,9 @@ defaults="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-$prof
 # The Chinese-UI boards ship Noto CJK captions by default (their overlays set
 # MUSE_UI_LANG_ZH): the noto overlay stacks into the base defaults, in the same
 # build directory. An explicit MUSE_CJK takes over (0: no CJK; 1: Unifont below).
+# MUSE_CJK=0 shares the default build directory, and an existing sdkconfig wins
+# over changed SDKCONFIG_DEFAULTS: switching CJK mode in place needs the clean
+# path (MUSE_INCREMENTAL is same-config only), or the old font config stays.
 case $profile in
     waveshare-s3-216|aidol-p4)
         [ -n "${MUSE_CJK:-}" ] || defaults="$defaults;devices/sdkconfig.muse-cjk-noto" ;;
@@ -399,6 +402,11 @@ fi
 # secret: never copy it into share/archive dirs (AGENTS.md, Muse Gadgets SDK
 # token). The firmware itself logs no token characters (tests/test_token_logs).
 python3 tools/muse/sdk_token_guard.py image "$B" --token-file "$token_file" || exit 1
+# Flash-size gate, re-run on the image about to be written: a failed (or only
+# warned) build still leaves muse-gadget.bin behind, and an oversized one
+# would write past ota_0 into ota_1/prod_data. Same thresholds as the build
+# gate (>=90% warns, >=98% fails, over-slot hard fail); fail-closed.
+python3 tools/check_flash_size.py "$B" || exit 1
 if [ -n "${iris:-}" ]; then
     # Through the board's Vibe Mode firmware, with Espressif's product command:
     # it switches the running app to Vibe Mode over ESP-Iris (or uses Vibe Mode

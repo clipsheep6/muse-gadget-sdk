@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "aidol_power.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -28,6 +30,11 @@ static const char *TAG = "aidol_power";
 static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t gauge;
 static bool gauge_inited;
+/* After init the CW2015 quick-start needs a moment to settle; VCELL can read 0
+ * for the first reads. Re-initing on every implausible sample reset the gauge
+ * before it ever settled (a permanent 0 loop). Allow a few grace reads first;
+ * only a sample still implausible after the grace means the gauge truly reset. */
+static int s_settle_reads;
 
 /* CW2015 register map and mode bits. The gauge powers up asleep; VCELL/SOC
  * read 0 until it is woken and given a battery profile. Run the wake + profile
@@ -66,28 +73,38 @@ static esp_err_t gauge_rd(uint8_t reg, uint8_t *val)
     return i2c_master_transmit_receive(gauge, &reg, 1, val, 1, 30);
 }
 
-static void gauge_init(void)
+static esp_err_t gauge_init(void)
 {
     uint8_t v;
-    gauge_wr(REG_MODE, MODE_SLEEP);
+    esp_err_t err = gauge_wr(REG_MODE, MODE_SLEEP);
     vTaskDelay(pdMS_TO_TICKS(20));
-    gauge_wr(REG_MODE, MODE_NORMAL);
+    if (err != ESP_OK) return err;
+    err = gauge_wr(REG_MODE, MODE_NORMAL);
     vTaskDelay(pdMS_TO_TICKS(10));
+    if (err != ESP_OK) return err;
     if (gauge_rd(REG_VERSION, &v) == ESP_OK && v != 0x73)
         ESP_LOGW(TAG, "CW2015 unexpected version 0x%02x", (unsigned)v);
-    for (int i = 0; i < SIZE_BATINFO; ++i)
-        if (gauge_wr(REG_BATINFO + i, cw_bat_config_info[i]) != ESP_OK) return;
-    if (gauge_rd(REG_CONFIG, &v) != ESP_OK) return;
+    for (int i = 0; i < SIZE_BATINFO; ++i) {
+        err = gauge_wr(REG_BATINFO + i, cw_bat_config_info[i]);
+        if (err != ESP_OK) return err;
+    }
+    err = gauge_rd(REG_CONFIG, &v);
+    if (err != ESP_OK) return err;
     v |= CONFIG_UPDATE_FLG;
     v &= ~CONFIG_ATHD_MASK;
     v |= ATHD_DEFAULT;
-    if (gauge_wr(REG_CONFIG, v) != ESP_OK) return;
-    gauge_wr(REG_MODE, MODE_RESTART);
+    err = gauge_wr(REG_CONFIG, v);
+    if (err != ESP_OK) return err;
+    err = gauge_wr(REG_MODE, MODE_RESTART);
     vTaskDelay(pdMS_TO_TICKS(20));
-    gauge_wr(REG_MODE, MODE_NORMAL);
-    gauge_wr(REG_MODE, MODE_QUICK_START);
+    if (err != ESP_OK) return err;
+    err = gauge_wr(REG_MODE, MODE_NORMAL);
+    if (err != ESP_OK) return err;
+    err = gauge_wr(REG_MODE, MODE_QUICK_START);
     vTaskDelay(pdMS_TO_TICKS(100));
+    if (err != ESP_OK) return err;
     ESP_LOGI(TAG, "CW2015 initialized (wake + profile + quick-start)");
+    return ESP_OK;
 }
 
 /* The input task polls every second: a broken gauge must not flood the log. */
@@ -101,8 +118,8 @@ static bool gauge_warn_due(void)
 }
 
 /* The two HP controllers belong to touch and audio. Only the input task
- * reads the gauge after board init. The profile is (re)written once at
- * gauge_init, so a reset gauge still reports SOC. */
+ * reads the gauge after board init. The profile is (re)written at gauge_init,
+ * retried after an implausible sample (a gauge that reset lost it). */
 
 static esp_err_t read_sample(uint8_t data[4])
 {
@@ -122,8 +139,10 @@ static esp_err_t read_sample(uint8_t data[4])
         if (err != ESP_OK) return err;
     }
     if (!gauge_inited) {
-        gauge_init();
+        esp_err_t err = gauge_init();
+        if (err != ESP_OK) return err;   /* a partial init is no init: retry on the next read */
         gauge_inited = true;
+        s_settle_reads = 5;   /* ~5 s of grace for quick-start to settle before a re-init */
     }
     const uint8_t vcell = 0x02; /* VCELL and SOC are consecutive big-endian registers. */
     esp_err_t err = i2c_master_transmit_receive(gauge, &vcell, 1, data, 4, 30);
@@ -148,27 +167,63 @@ esp_err_t aidol_power_read(muse_power_t *out)
     }
     int mv = (((unsigned)data[0] << 8 | data[1]) * 305U + 500U) / 1000U;
     if (mv < 2000 || mv > 4500 || data[2] > 100) {
+        if (s_settle_reads > 0) {
+            s_settle_reads--;   /* still settling after init: read again next poll, no re-init */
+        } else {
+            gauge_inited = false;   /* settled and still implausible: a reset gauge, re-init next read */
+        }
         if (gauge_warn_due()) {
-            ESP_LOGW(TAG, "CW2015 implausible sample: mv=%d soc=%u", mv, (unsigned)data[2]);
+            ESP_LOGW(TAG, "CW2015 implausible sample: mv=%d soc=%u (raw %02x %02x, settle=%d)",
+                     mv, (unsigned)data[2], (unsigned)data[0], (unsigned)data[1], s_settle_reads);
             if (!mv) {
-                const uint8_t version_reg = 0x00, mode_reg = 0x0a;
-                uint8_t version, mode;
+                const uint8_t version_reg = 0x00, mode_reg = 0x0a, config_reg = 0x08;
+                uint8_t version, mode, config;
                 if (i2c_master_transmit_receive(gauge, &version_reg, 1, &version, 1, 30) == ESP_OK &&
-                    i2c_master_transmit_receive(gauge, &mode_reg, 1, &mode, 1, 30) == ESP_OK) {
-                    ESP_LOGW(TAG, "CW2015 version=0x%02x mode=0x%02x", (unsigned)version, (unsigned)mode);
+                    i2c_master_transmit_receive(gauge, &mode_reg, 1, &mode, 1, 30) == ESP_OK &&
+                    i2c_master_transmit_receive(gauge, &config_reg, 1, &config, 1, 30) == ESP_OK) {
+                    ESP_LOGW(TAG, "CW2015 version=0x%02x mode=0x%02x config=0x%02x",
+                             (unsigned)version, (unsigned)mode, (unsigned)config);
                 }
             }
         }
         return ESP_ERR_INVALID_RESPONSE;
     }
+    s_settle_reads = 0;   /* a plausible sample: settled */
     /* No VBUS/charge-status input is routed to the P4. */
     *out = (muse_power_t){ .battery_mv = mv, .battery_pct = data[2] };
     return ESP_OK;
 }
 
-static esp_err_t wait_for_charge(void)
+/* The badge has no hardware power key: BOOT (GPIO47) cannot wake deep sleep,
+ * so a press right after a person's power-off used to wait out the whole
+ * 120 s recheck. Keep the first minute after a person's off on a 3 s cadence
+ * and boot on a held key at any timer wake; after that fall back to 120 s to
+ * protect the battery. A low-battery off keeps the 120 s cadence and still
+ * boots by itself once charge recovers (no key needed). */
+#define POWER_OFF_FAST_AGE_S 60
+#define POWER_OFF_FAST_S 3
+#define POWER_OFF_SLOW_S 120
+#define POWER_KEY_GPIO 47
+static RTC_DATA_ATTR uint32_t s_off_age_s;
+static RTC_DATA_ATTR bool s_user_off;
+
+static bool power_key_held(void)
 {
-    esp_err_t err = esp_sleep_enable_timer_wakeup(120ULL * 1000000);
+    gpio_set_direction(POWER_KEY_GPIO, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(POWER_KEY_GPIO, GPIO_PULLUP_ONLY);
+    for (int i = 0; i < 3; ++i) {
+        if (gpio_get_level(POWER_KEY_GPIO) != 0) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
+static esp_err_t wait_for_charge(uint32_t secs)
+{
+    s_off_age_s += secs;
+    esp_err_t err = esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000);
     if (err != ESP_OK) return err;
     esp_deep_sleep_start();
     return ESP_OK;
@@ -218,7 +273,13 @@ static void preflight_wdt_stop(void)
 void aidol_power_preflight(void)
 {
     bool retry = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    if (!retry) {
+        s_off_age_s = 0;
+        s_user_off = false;
+    }
     preflight_wdt_start();
+    bool key = retry && s_user_off && power_key_held();
+    bool ok = false;
     for (int i = 0; i < 3; ++i) {
         preflight_wdt_feed();
         muse_power_t sample;
@@ -227,20 +288,39 @@ void aidol_power_preflight(void)
             return;
         }
         if (retry ? sample.battery_mv >= AIDOL_POWER_WAKE_MV : sample.battery_mv > AIDOL_POWER_LOW_MV) {
-            preflight_wdt_stop();
-            return;
+            ok = true;
+            break;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     preflight_wdt_stop();
-    wait_for_charge();
+    if (ok && (!retry || !s_user_off || key)) {
+        /* Fresh boot, charge recovery after a low-battery off, or a held
+         * power-on key after a person's off. */
+        s_off_age_s = 0;
+        s_user_off = false;
+        return;
+    }
+    uint32_t secs = POWER_OFF_SLOW_S;
+    if (ok && s_user_off && s_off_age_s < POWER_OFF_FAST_AGE_S) {
+        secs = POWER_OFF_FAST_S;   /* recent off: catch a power-on press soon */
+    }
+    wait_for_charge(secs);
 }
 
 esp_err_t aidol_power_off(void)
 {
-    /* Manual off needs the hardware power key. Low cells get a timed recheck. */
-    muse_power_t last = muse_state_power();
-    if (last.battery_mv > 0 && last.battery_mv <= AIDOL_POWER_LOW_MV) return wait_for_charge();
-    esp_deep_sleep_start();
-    return ESP_OK;
+    /* A person's off: short recheck cadence so a power-on press is caught
+     * within seconds (the key cannot wake deep sleep on this chip). */
+    s_user_off = true;
+    s_off_age_s = 0;
+    return wait_for_charge(POWER_OFF_FAST_S);
+}
+
+esp_err_t aidol_power_off_low_battery(void)
+{
+    /* Low-battery off: protect the cell with the long cadence; preflight
+     * boots by itself once charge recovers. */
+    s_user_off = false;
+    return wait_for_charge(POWER_OFF_SLOW_S);
 }

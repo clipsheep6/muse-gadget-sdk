@@ -189,6 +189,14 @@ bool muse_feedback_silent(void)
     return s_silent || !muse_settings_speaker_on() || muse_settings_volume() == 0;
 }
 
+bool muse_feedback_silent_switch(void)
+{
+    /* The user's own Silent flag only, for the settings switch. The effective
+     * getter above also reads ON while volume is 0 / speaker muted, which made
+     * the switch look stuck ON and unable to turn off (UX review S4). */
+    return s_silent;
+}
+
 bool muse_feedback_dnd(void)
 {
     return s_dnd;
@@ -424,6 +432,14 @@ void muse_feedback_emit(muse_feedback_event_t ev)
         if (text && !muse_state_caption_is_owned() && mode != MUSE_MODE_THINKING && mode != MUSE_MODE_SPEAKING) {
             muse_state_set_hint_for(text, 1600);
         }
+    }
+    /* 216 Silent + screen-off: no motor, flash disabled (privacy), so TEXT on a
+     * dark panel is the only channel left — not perceivable. Briefly wake to
+     * show the hint (the contract's one-perceivable-channel rule, A7); auto-sleep
+     * returns the panel to dark. Capability-gated: only when nothing else fired.
+     * An active-turn error gets the same wake: it is never an ambient miss. */
+    if ((r->ambient || ev == MUSE_FB_ERROR) && ch == MUSE_FB_CH_TEXT && !screen_lit()) {
+        muse_state_set_asleep(false);
     }
     if (ch & MUSE_FB_CH_EARCON) {
         atomic_store(&s_pending, (unsigned)ev + 1);

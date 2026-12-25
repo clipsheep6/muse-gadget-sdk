@@ -13,8 +13,10 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0
 """The standby caption's single-line scale-to-fit seam (update_status, upstream
-#494): paged lines joined, measured, and shrunk to the width one line survives
-on the panel instead of wrapping off its bottom chord."""
+#494): paged lines joined (the space the pager consumed put back, CJK joins
+space-free), measured, and shrunk to the width one line survives on the panel
+instead of wrapping off its bottom chord — down to a readable floor, past
+which the label ellipsizes rather than shrinking to sub-pixel glyphs."""
 import os
 from pathlib import Path
 import shlex
@@ -38,11 +40,16 @@ typedef struct lv_obj_t { int dummy; } lv_obj_t;
 typedef struct { int dummy; } lv_font_t;
 #define CAPTION_W 256
 #define CAPTION_FIT_W 160
+#define CAPTION_FIT_SCALE_MIN 128
 #define CAPTION_LINE_SPACE 2
 #define MUSE_CAPTION_MAX 400
 #define MUSE_CAPTION_BSS
 #define LV_COORD_MAX 32767
 #define LV_TEXT_FLAG_NONE 0
+typedef enum { MUSE_TEXT_NOT_CJK, MUSE_TEXT_CJK, MUSE_TEXT_CJK_CLOSE } muse_text_cjk_t;
+static muse_text_cjk_t muse_text_cjk(const char *s) {
+    return (unsigned char)s[0] >= 0xE0 ? MUSE_TEXT_CJK : MUSE_TEXT_NOT_CJK;
+}
 static lv_obj_t caption_obj, *s_caption_lbl = &caption_obj, *lbl = &caption_obj;
 static int s_caption_fit_w = 256;
 static bool s_long, s_small;
@@ -78,27 +85,42 @@ static void lv_obj_set_style_transform_pivot_y(lv_obj_t *o, int v, int part) {
 
 CASES = r'''
 int main(void) {
-    /* A paged caption wider than the line: joined, then shrunk to the design
-     * width (the 216 rounded square keeps its 256 px caption box). */
+    /* A paged caption wider than the line: joined (the pager's consumed space
+     * put back), then shrunk to the design width (the 216 rounded square keeps
+     * its 256 px caption box). */
     g_measured_x = 400;
     const char *shown = fit("page one\npage two");
-    assert(strcmp(shown, "page onepage two") == 0);
-    assert(strcmp(g_measured_text, "page onepage two") == 0);   /* measured joined, not paged */
+    assert(strcmp(shown, "page one page two") == 0);
+    assert(strcmp(g_measured_text, "page one page two") == 0);   /* measured joined, not paged */
     assert(g_width == 402 && g_scale_x == 256 * 256 / 400 && g_scale_y == g_scale_x);
     assert(g_pivot_x == g_width / 2 && g_pivot_y == 34 / 2);
+    /* An explicit newline joins with a space too; CJK joins stay space-free. */
+    g_measured_x = 100;
+    shown = fit("hello\nworld");
+    assert(strcmp(shown, "hello world") == 0);
+    shown = fit("\xe4\xbd\xa0\xe5\xa5\xbd\n\xe4\xb8\x96\xe7\x95\x8c");   /* 你好 / 世界 */
+    assert(strcmp(shown, "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c") == 0);
     /* A short caption keeps the native size and the design width. */
     g_measured_x = 100;
     shown = fit("Ready");
     assert(strcmp(shown, "Ready") == 0 && g_width == 256 && g_scale_x == 256 && g_scale_y == 256);
-    /* A round panel's bottom row survives CAPTION_FIT_W, not the design width. */
+    /* A round panel's bottom row survives CAPTION_FIT_W; past the readable
+     * floor the scale holds and the label width ellipsizes the overflow. */
     board.round = true;
     g_measured_x = 400;
     fit("page one\npage two");
-    assert(g_scale_x == 160 * 256 / 400 && g_width == 402);
+    assert(g_scale_x == CAPTION_FIT_SCALE_MIN && g_width == 160 * 256 / CAPTION_FIT_SCALE_MIN + 2);
     /* A rim board's narrower design width still wins when it is smaller. */
     s_caption_fit_w = 128;
     fit("page one\npage two");
-    assert(g_scale_x == 128 * 256 / 400);
+    assert(g_scale_x == CAPTION_FIT_SCALE_MIN && g_width == 128 * 256 / CAPTION_FIT_SCALE_MIN + 2);
+    /* A long caption (the 1600-byte recovery prompts) holds the floor instead
+     * of shrinking to sub-pixel glyphs. */
+    s_caption_fit_w = 256; board.round = false;
+    g_measured_x = 4000;
+    fit("page one\npage two");
+    assert(g_scale_x == CAPTION_FIT_SCALE_MIN && g_scale_y == CAPTION_FIT_SCALE_MIN
+           && g_width == 256 * 256 / CAPTION_FIT_SCALE_MIN + 2);
     /* An empty caption resets the transform for the next one. */
     s_caption_fit_w = 256; board.round = false;
     g_measured_x = 0;

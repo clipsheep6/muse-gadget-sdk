@@ -10,6 +10,7 @@
  * limitations under the License.
  */
 #include "sdkconfig.h"
+#include "esp_attr.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "avatar_sync.h"
 #include "muse_avatar.h"
@@ -79,7 +80,8 @@ typedef struct { muse_avatar_image_t view; unsigned refs; uint32_t crc, content_
 /* raw_pixels: the decoded still, which the cache saves; view.data.pixels is it, or its matted copy with
  * alpha. base: an unmatted image whose raw_pixels this one shares (a matte made later), released with it. */
 static image_t *s_image;
-static avatar_identity_t s_identity;
+// Worker-task-only identity (no ISR/DMA); in PSRAM to free internal DRAM.
+EXT_RAM_BSS_ATTR static avatar_identity_t s_identity;
 static uint8_t s_binding[32];
 #if CONFIG_MUSE_PIXEL_AVATAR
 /* Only the avatar worker writes this authority record. It belongs to content,

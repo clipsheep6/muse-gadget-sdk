@@ -189,7 +189,8 @@ static unsigned s_edit_setup_gen;   // the setup the oldest unwritten change was
 static volatile bool s_chosen;  // s_ssid was just chosen: join it, not whichever is nearest
 static volatile bool s_away;    // no saved network showed up in the last scan
 
-static muse_wifi_ap_t s_aps[SCAN_MAX];
+// Provisioning scan list, task-only (no ISR/DMA); in PSRAM to free internal DRAM.
+EXT_RAM_BSS_ATTR static muse_wifi_ap_t s_aps[SCAN_MAX];
 static int s_ap_count;
 static uint32_t s_scan_gen;
 static volatile bool s_scanning;
@@ -964,8 +965,9 @@ static void boot_task(void *arg) {
     // The product key classifier registers its edge filter before the input
     // task starts (inside muse_app_run). Here rather than in muse_app_run(),
     // the TTS precedent, so builds without it keep muse_app.c as it was.
-    // This board has three readable keys (KEY3/BOOT/PWR), not one.
-    muse_key_roles_init(false);
+    // Single-key boards (no aux key) get the single-key contract: hold to
+    // provision, tap only wakes. Derived from the board, not a per-board guess.
+    muse_key_roles_init(!muse_board_get()->aux_button);
 #endif
 #if CONFIG_MUSE_FEEDBACK
     // The feedback engine's defaults and flash-frame actuator, before the
@@ -1090,6 +1092,14 @@ static bool console_line(const char *line) {
 }
 #endif
 
+#if CONFIG_MUSE_DEEP_SLEEP_AFTER_S > 0
+// The deep-sleep tier's veto: an update in progress (ota.h: one owner at a
+// time) must not be cut by the deepest idle sleep.
+static bool glue_sleep_veto(void) {
+    return ota_owner() != OTA_OWNER_NONE;
+}
+#endif
+
 void muse_glue_start(void) {
     // The user's way into SAFE (muse_bootguard.h): the board's SAFE key
     // pressed in the first 3 s and held 10 s. Watched from here, the boot's
@@ -1121,6 +1131,9 @@ void muse_glue_start(void) {
     muse_input_set_console_hook(glue_console_command);
 #endif
     muse_input_set_safe_console_hook(glue_link_console);
+#if CONFIG_MUSE_DEEP_SLEEP_AFTER_S > 0
+    muse_input_set_sleep_veto(glue_sleep_veto);
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     muse_input_set_press_hook(glue_press);   // a press the gadget itself detected opens start_mic
 #endif

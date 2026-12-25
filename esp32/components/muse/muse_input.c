@@ -65,6 +65,7 @@
 #include "muse_chat.h"
 #include "muse_options.h"
 #include "muse_console.h"
+#include "muse_deepsleep.h"
 #include "muse_link.h"
 #include "muse_mic_ring.h"
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
@@ -96,6 +97,9 @@
 #include "muse_spk_dsp.h"   /* >spk.dsp */
 #if !CONFIG_MUSE_UI_FREEINK
 #include "muse_settings_ui.h"   /* LVGL only; e-paper builds use FreeInk */
+#endif
+#if CONFIG_MUSE_CONTROL_UI && !CONFIG_MUSE_UI_FREEINK
+#include "muse_control_ui.h"   /* cover-off guard: the control bar overlay */
 #endif
 #include "muse_state.h"
 #include "muse_ui.h"
@@ -447,6 +451,7 @@ static const char *TAG = "muse_input";
 
 #define POLL_MS 10
 #define REST_POLL_MS 50        /* screen off and paused: still quick to wake */
+#define DISPLAY_PAUSE_GRACE_S 30   /* dark this long before the DSI teardown; quick on/off stays backlight-only */
 #define REST_WAIT_MS 1000      /* paused, buttons that interrupt: the rest waits this long */
 #define NAP_WAIT_MS 10000      /* ... and Wi-Fi napping */
 #define POWER_MS 2000          /* refresh battery */
@@ -466,6 +471,15 @@ static const char *TAG = "muse_input";
 static QueueHandle_t s_queue;
 static bool (*s_console_hook)(const char *line);
 static unsigned (*s_edge_filter)(unsigned ev);
+#if CONFIG_MUSE_DEEP_SLEEP_AFTER_S > 0
+static muse_deepsleep_t s_deepsleep = MUSE_DEEPSLEEP_INIT;
+static bool (*s_sleep_veto)(void);   /* main's veto: an OTA in progress (ota_owner) */
+
+void muse_input_set_sleep_veto(bool (*veto)(void))
+{
+    s_sleep_veto = veto;
+}
+#endif
 
 void muse_input_set_edge_filter(unsigned (*filter)(unsigned ev))
 {
@@ -512,6 +526,7 @@ static volatile bool s_power_off_requested;
 static volatile bool s_low_battery_off_requested;   /* muse_board_t.power_off_low_battery's turn */
 static uint32_t s_low_caption;   /* the shutdown warning's caption token (muse_ui_notify_low_battery_owned) */
 static volatile bool s_restart_requested;
+static volatile bool s_deepsleep_req;   /* ">deepsleep": the bench enters the deep tier at once */
 static volatile bool s_power_off_armed;   /* the console's power.off=N: at s_power_off_at */
 static volatile TickType_t s_power_off_at;
 static bool s_cpu_pd;       /* muse_input_power_init() holds the CPU's retention memory */
@@ -772,6 +787,78 @@ static void set_asleep(bool asleep, const char *why)
     }
 }
 
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216 || CONFIG_MUSE_BOARD_AIDOL_P4
+/* Cover-the-screen screen-off: the board's touch read (muse_cover.h) detected a
+ * sustained cover and set this flag. The input task runs the guards and sleeps,
+ * never the LVGL/touch read itself. */
+static atomic_bool s_cover_off;
+
+void muse_input_cover_off(void)
+{
+    atomic_store(&s_cover_off, true);
+    if (s_input) {
+        xTaskNotifyGive(s_input);   /* out of wait_buttons(): the guards run on this task */
+    }
+}
+
+/* PWR "exit talk" during a Mode A realtime call hangs up, not just cancels a
+ * chat turn (UX review T1): the voice task closes the call on MUSE_PTT_END_CALL.
+ * The same event the StopWatch speaker button posts. */
+void muse_input_end_call(void)
+{
+    if (!muse_voice_in_call()) {
+        return;   /* only a realtime call has a call to end; a chat turn uses cancel */
+    }
+    muse_state_poke();
+    post(MUSE_PTT_END_CALL, false);
+}
+
+/* A cover only sleeps an awake idle face: no turn/call, no settings/control-bar
+ * overlay, no menu/card/passcode, not provisioning/pairing, and no swipe owning
+ * the touch. set_asleep still refuses to hide a recording note (NOTE_TOGGLED). */
+static void cover_off_check(void)
+{
+    if (!atomic_exchange(&s_cover_off, false) || muse_state_asleep()) {
+        return;
+    }
+    if (muse_state_mode(NULL) != MUSE_MODE_IDLE || muse_state_own_turn()) {
+        return;
+    }
+    if (muse_voice_in_call() || muse_mic_ring_on() || muse_voice_reply_holds_panel()) {
+        return;
+    }
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (muse_call_active()) {
+        return;
+    }
+#endif
+    if (!muse_ui_face_active() || muse_ui_card_shown() || muse_menu_is_open()) {
+        return;
+    }
+    if (muse_passcode_ui_locked_face() || muse_passcode_ui_covering()) {
+        return;
+    }
+#if CONFIG_MUSE_CONTROL_UI
+    if (muse_control_ui_shown()) {
+        return;
+    }
+#endif
+    if (muse_ui_swiping() || muse_ui_volume_swiping()) {
+        return;
+    }
+    muse_link_state_t link = muse_link_state();
+    if (link != MUSE_LINK_ONLINE && link != MUSE_LINK_OFFLINE) {
+        return;   /* boot / unpaired / pairing / confirming / connecting: provisioning */
+    }
+    muse_ble_status_t ble;
+    muse_ble_status(&ble);
+    if (ble.passkey) {
+        return;   /* a phone pairing passkey is on show */
+    }
+    set_asleep(true, "cover");
+}
+#endif
+
 static void toggle_phone_setup(void)
 {
     bool on = !muse_settings_ble_on();
@@ -780,11 +867,12 @@ static void toggle_phone_setup(void)
     muse_ble_status_t b;
     muse_ble_status(&b);
     if (on && b.name[0]) {
-        /* The setup name stays up: it is the instruction for pairing, an
-         * owner's caption research activity never covers. */
-        (void)muse_state_set_caption_owned("Phone setup: %s", b.name);
+        /* The pairing overlay shows the name to pair with. A plain caption
+         * confirms it without owning the standby line: an owned caption
+         * suppressed the overlay and leaked the unprovisioned main face. */
+        muse_state_set_caption("Phone setup: %s", b.name);
     } else if (on) {
-        (void)muse_state_set_caption_owned("Phone setup on");
+        muse_state_set_caption("Phone setup on");
     } else {
         /* Off is a confirmation, not a state worth keeping on screen. */
         muse_state_set_hint("Phone setup off");
@@ -1491,19 +1579,33 @@ static void check_sleep(void)
         return;
     }
     bool rested = !s_held_seen_us || now - s_held_seen_us > (int64_t)after * 1000000;
-    if (after && !muse_state_asleep() && (mode == MUSE_MODE_IDLE || turn) && rested
+    if (after && !muse_state_asleep() && (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_ERROR || turn) && rested
         && muse_state_idle_secs() > after) {
         set_asleep(true, "auto-sleep");
     }
 }
+
+/* P4 rev<3 CPLL steps are 360/180/90 (+XTAL). With 200M PSRAM the AXI floor
+ * (CONFIG_SPIRAM_SPEED) sits above every lower step, so any DFS drop forces
+ * the MSPI into low-speed mode, and the runtime re-tune faults on rev<3.
+ * 80M PSRAM would keep the 90M step above the floor, but the field test hung
+ * on a high->high re-tune too: ANY runtime mspi_timing_change_speed_mode_
+ * cache_safe is unreliable on this silicon, so DFS stays off until an IDF
+ * fix. The button interrupt still wakes the paused input task instantly. */
+#if CONFIG_SPIRAM_SPEED <= 90
+#define P4_DFS_MIN_MHZ 90
+#else
+#define P4_DFS_MIN_MHZ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ
+#endif
 
 static void set_cpu_low(bool low)
 {
 #if CONFIG_PM_ENABLE
     esp_pm_config_t pm = {
         .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
-        .min_freq_mhz = low ? CONFIG_XTAL_FREQ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
-        .light_sleep_enable = low,
+        .min_freq_mhz = low ? (muse_board->no_cpu_light_sleep ? P4_DFS_MIN_MHZ : CONFIG_XTAL_FREQ)
+                            : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .light_sleep_enable = low && !muse_board->no_cpu_light_sleep,
     };
     if (s_cpu_pd) {
         /* Light sleep stays configured: turning it off would free the
@@ -1585,13 +1687,31 @@ bool muse_input_cpu_pd(void)
 static bool update_power(void)
 {
     static bool paused;
-    bool pause = muse_board->display_pause && muse_state_on_battery() && muse_state_asleep()
-                 && muse_ui_dark() && muse_voice_resting();
+    static int64_t dark_since;   /* when the panel went dark and stayed dark */
+    int64_t now = esp_timer_get_time();
+    bool dark = muse_state_asleep() && muse_ui_dark() && muse_voice_resting();
+    if (dark && !dark_since) {
+        dark_since = now;
+    } else if (!dark) {
+        dark_since = 0;
+    }
+    /* Tiered suspend: a quick on/off only toggles the backlight (instant wake).
+     * Tear the DSI chain down only after the panel has stayed dark a grace
+     * stretch, so frequent wakes never pay the panel rebuild; a sustained off
+     * reaches the deep tier (DSI + backlight off). */
+    bool sustained = dark_since && (now - dark_since) >= (int64_t)DISPLAY_PAUSE_GRACE_S * 1000000;
+    bool pause = muse_board->display_pause && muse_state_on_battery() && sustained;
 #if CONFIG_MUSE_MIRROR
     /* The viewer needs LVGL timers even while the physical screen is dark. */
     pause = pause && !muse_mirror_connected();
 #endif
-    bool want_low = pause && !muse_console_host();
+    /* A board that cannot key-wake from light sleep (no_cpu_light_sleep) gets
+     * DFS without light sleep, floored above the PSRAM AXI threshold so the
+     * MSPI never enters low-speed mode (its low->high re-entry faults on P4
+     * rev<3). At 200M PSRAM no such floor exists and the CPU stays at full
+     * clock. The button interrupt still wakes the paused input task instantly. */
+    bool want_low = pause && !muse_console_host() &&
+                    (!muse_board->no_cpu_light_sleep || P4_DFS_MIN_MHZ < CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     if (pause == paused && want_low == s_cpu_low) {
         return paused;
     }
@@ -1607,7 +1727,7 @@ static bool update_power(void)
     paused = pause;
     s_cpu_low = want_low;
     ESP_LOGI(TAG, "%s", s_cpu_low ? "low power: display paused"
-                        : paused  ? "display paused (USB host: CPU at full speed)"
+                        : paused  ? "display paused (DSI off, CPU polling)"
                                   : "full power");
     return paused;
 }
@@ -2605,10 +2725,24 @@ static void input_task(void *arg)
         }
 
         muse_wdt_feed(MUSE_WDT_MUSE_INPUT);   /* the gadget watchdog (muse_wdt.h) */
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216 || CONFIG_MUSE_BOARD_AIDOL_P4
+        cover_off_check();   /* a sustained cover sleeps the idle face (muse_cover.h) */
+#endif
         power_requests();
         if (s_restart_requested) {
             s_restart_requested = false;
             restart();
+        }
+        if (s_deepsleep_req) {
+            s_deepsleep_req = false;
+            if (muse_board->deep_sleep) {
+                ESP_LOGI(TAG, "deep sleep: bench request");
+                esp_err_t err = muse_board->deep_sleep();
+                ESP_LOGW(TAG, "deep sleep didn't start: %s", esp_err_to_name(err));
+            } else {
+                printf("@deepsleep none\n");
+                fflush(stdout);
+            }
         }
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
         muse_call_poll();   /* a call that ended takes its video with it */
@@ -2634,6 +2768,37 @@ static void input_task(void *arg)
 
         paused = update_power();
         bool napping = update_wifi_nap(now, paused);
+#if CONFIG_MUSE_DEEP_SLEEP_AFTER_S > 0
+        /* The deepest idle tier (muse_deepsleep.h): a long continuous rest on
+         * real battery ends in the board's deep sleep; a wake key boots the
+         * gadget fresh. Everything that must stay reachable vetoes it: a USB
+         * host, phone setup, a pairing passkey, provisioning, a turn, an OTA
+         * (the veto), a bench nap (as-if battery is not real battery). */
+        if (muse_board->deep_sleep) {
+            /* USB plugged in always vetoes deep sleep, with or without a
+             * battery: a gadget on the bench must stay reachable for flashing
+             * and debug. VBUS presence is the hard veto (independent of the
+             * battery reading); the USB host link is a second layer. */
+            muse_power_t p = muse_state_power();
+            bool rest = paused && napping && !p.usb && !muse_console_host()
+                        && muse_state_on_battery_real() && !muse_settings_ble_on();
+            if (rest) {
+                muse_ble_status_t ble;
+                muse_ble_status(&ble);
+                muse_link_state_t link = muse_link_state();
+                muse_mode_t mode = muse_state_mode(NULL);
+                rest = !ble.passkey
+                       && (link == MUSE_LINK_ONLINE || link == MUSE_LINK_OFFLINE)
+                       && (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_ERROR)
+                       && (!s_sleep_veto || !s_sleep_veto());
+            }
+            if (muse_deepsleep_due(&s_deepsleep, rest, esp_timer_get_time(), CONFIG_MUSE_DEEP_SLEEP_AFTER_S)) {
+                ESP_LOGI(TAG, "deep sleep: %d s of continuous rest", CONFIG_MUSE_DEEP_SLEEP_AFTER_S);
+                esp_err_t err = muse_board->deep_sleep();
+                ESP_LOGW(TAG, "deep sleep didn't start: %s", esp_err_to_name(err));
+            }
+        }
+#endif
         muse_battery_note_state(muse_state_asleep(), s_cpu_low);
         /* Paused, anything but a button (a pairing prompt, an image) is
          * noticed within REST_WAIT_MS. Napping, nothing comes over the
@@ -3572,6 +3737,14 @@ static bool console_command(char *line, bool whole)
         muse_state_set_as_if_battery(true);
         set_asleep(true, "serial");
         s_nap_now = true;
+        return true;
+    }
+    /* Bench: the deep-sleep tier at once (no idle window), to verify entry and
+     * the key wake without waiting out the rest. The input task runs it. */
+    if (!strcmp(line, "deepsleep")) {
+        s_deepsleep_req = true;
+        printf("@deepsleep requested\n");
+        fflush(stdout);
         return true;
     }
     /* Bench: the mic ring on or off without a capture (a test pattern for a

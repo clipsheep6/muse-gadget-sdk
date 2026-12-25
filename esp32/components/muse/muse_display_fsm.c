@@ -30,9 +30,11 @@
 
 #include "muse_board.h"
 #include "muse_link.h"
+#include "muse_lang.h"
 #include "muse_settings.h"
 #include "muse_settings_product.h"
 #include "muse_state.h"
+#include "muse_avatar_motion.h"
 #include "muse_ui.h"
 #if CONFIG_MUSE_KEY_ROLES
 #include "muse_key_roles.h"
@@ -48,6 +50,9 @@ static const char *TAG = "muse_disp";
 #define DIM_LEAD_S           10
 #define ALWAYS_ON_DIM_S      20
 #define DIM_FACTOR_PCT       50    /* idle dim to this fraction of the user level (待标定) */
+#define STATIC_DIM_FACTOR_PCT 30   /* a still avatar (no clip playing) dims harder: pixel-shift
+                                    * barely moves a large white area, so current reduction is
+                                    * the real burn-in guard (待标定) */
 #define SHIFT_PX             2     /* pixel-shift amplitude (SPEC proposal 1-2px, 待标定) */
 #define SHIFT_PERIOD_S       180   /* pixel-shift period (SPEC proposal few min, 待标定) */
 
@@ -62,6 +67,7 @@ static int64_t s_last_shift_us;
 static int s_shift_idx;
 static int s_shift_dx, s_shift_dy;     /* pending shift, read on the LVGL task */
 static int s_preview_pct;              /* pending dim level, read on the LVGL task */
+static int s_presleep_ms;              /* wake-hint lifetime, read on the LVGL task */
 
 /* ---- LVGL-task commands (queued via muse_ui_run_in_lvgl) ---- */
 
@@ -82,6 +88,19 @@ static void lvgl_cmd(const char *arg)
         muse_ui_preview_brightness(s_preview_pct);   /* temporary override, not persisted */
     } else if (strcmp(arg, "undim") == 0) {
         muse_ui_preview_brightness(-1);              /* back to the person's setting */
+    } else if (strcmp(arg, "presleep") == 0) {
+        /* Wake affordance: the caption says which key wakes, over the dim
+         * lead (never an owned caption, never delaying sleep). */
+        if (!muse_state_caption_is_owned()) {
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
+            const char *text = muse_lang_is_zh() ? "按 KEY3 唤醒" : "KEY3 wakes";
+#elif CONFIG_MUSE_BOARD_AIDOL_P4
+            const char *text = muse_lang_is_zh() ? "按 BOOT 唤醒" : "BOOT wakes";
+#else
+            const char *text = muse_lang_is_zh() ? "按说话键唤醒" : "Talk key wakes";
+#endif
+            muse_state_set_hint_for(text, (uint32_t)s_presleep_ms);
+        }
     }
 }
 
@@ -116,6 +135,13 @@ static void fsm_flash(int ms, int pct)
     b->panel_sleep(false);
     b->set_brightness(pct);
     vTaskDelay(pdMS_TO_TICKS(ms));
+    /* A user wake during the flash owns the panel now: don't put it back to
+     * sleep or leave it at brightness 0 (narrows the flash/wake race; the
+     * wake's own SLPOUT may still interleave, self-healing at the next cycle). */
+    if (!muse_state_asleep()) {
+        b->set_brightness(muse_settings_brightness());
+        return;
+    }
     b->set_brightness(0);
     b->panel_sleep(true);
 }
@@ -154,7 +180,11 @@ int muse_display_fsm_brightness(void)
 static int dim_pct(void)
 {
     int user = muse_settings_brightness();
-    int dim = user * DIM_FACTOR_PCT / 100;
+    /* A still avatar (no clip worker running: a static account avatar, motion
+     * off, or shed) holds the same pixels, so dim it harder than an animated
+     * one. Pixel-shift only rotates a 2px edge band, not a large white field. */
+    int factor = muse_avatar_motion_playing() ? DIM_FACTOR_PCT : STATIC_DIM_FACTOR_PCT;
+    int dim = user * factor / 100;
     int floor = muse_settings_brightness_min();
     return dim < floor ? floor : dim;
 }
@@ -195,8 +225,9 @@ static void fsm_tick(int64_t now)
     /* Short timeouts still get at least half their interval at full brightness. */
     int lead = sleep_s / 2 < DIM_LEAD_S ? sleep_s / 2 : DIM_LEAD_S;
     int dim_after = sleep_s ? sleep_s - lead : ALWAYS_ON_DIM_S;
-    bool idle_face = oled && !asleep && !setup && !own_turn && !raise && !woke &&
-                     mode == MUSE_MODE_IDLE && face && !card;
+    bool idle_ok = !asleep && !setup && !own_turn && !raise && !woke &&
+                   mode == MUSE_MODE_IDLE && face && !card;
+    bool idle_face = oled && idle_ok;
     bool dim = idle_face && idle >= dim_after;
     if (dim != s_dimmed) {
         if (dim) s_preview_pct = dim_pct();
@@ -205,6 +236,16 @@ static void fsm_tick(int64_t now)
     if (idle_face && now - s_last_shift_us >= SHIFT_PERIOD_US) {
         advance_shift();
         if (queue_lvgl("shift")) s_last_shift_us = now;
+    }
+    /* Wake affordance on both panel kinds: OLED shows it over the dim, LCD
+     * (no dim phase) over the same lead window before sleep. Once a stretch. */
+    static bool s_hint_shown;
+    bool hint_due = idle_ok && sleep_s > 0 && idle >= dim_after;
+    if (!hint_due) {
+        s_hint_shown = false;
+    } else if (!s_hint_shown) {
+        s_presleep_ms = lead * 1000;
+        if (queue_lvgl("presleep")) s_hint_shown = true;
     }
 }
 

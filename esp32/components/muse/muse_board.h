@@ -180,6 +180,15 @@ typedef struct {
      * so the chip can light-sleep. Buttons still wake it. NULL: LVGL keeps
      * running. */
     void (*display_pause)(bool pause);
+    /* True: this board cannot wake from CPU light sleep with a key (ESP32-P4:
+     * GPIO light-sleep wake exists only on ESP32/S2/S3, and the P4 sleep-wake
+     * pins are GPIO0-15, not the mode key; a timer-scan workaround also makes
+     * the P4 light-sleep wake itself fault). The deep power tier then stops at
+     * display_pause (DSI + backlight off) with the CPU awake on the button
+     * interrupt, so a press wakes instantly and re-inits the panel. DFS may
+     * still run without light sleep, floored above the PSRAM speed so the
+     * MSPI never enters low-speed mode (muse_input.c P4_DFS_MIN_MHZ). */
+    bool no_cpu_light_sleep;
     /* FreeInk boards (CONFIG_MUSE_UI_FREEINK): 1 and the touch point while a
      * finger is down, in screen coordinates (width x height, as above); 0
      * with none; negative when the read failed (neither: a held press stays
@@ -330,6 +339,14 @@ typedef struct {
      * a way back from a power-off under test. Armed only by the console's
      * power.wake=N; never by the firmware itself. NULL: the chip can't. */
     esp_err_t (*power_on_timer)(int secs);
+    /* The deepest idle tier (muse_deepsleep.h, CONFIG_MUSE_DEEP_SLEEP_AFTER_S):
+     * after a long continuous low-power rest on battery, the input task calls
+     * this; the board turns everything but its wake keys and its power chip
+     * off and deep sleeps. A wake key boots the gadget fresh (pairing and
+     * settings live in flash; PSRAM holds only what a boot rebuilds). Never
+     * returns on success. NULL: light sleep stays the deepest tier (a board
+     * whose keys can't wake deep sleep, as the AIDOL's single non-RTC key). */
+    esp_err_t (*deep_sleep)(void);
     /* A vibration motor: buzz for ms at pct strength, without blocking
      * (once at the talk threshold and at setup confirm,
      * honoring haptics). NULL: no motor. */

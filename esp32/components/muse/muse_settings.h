@@ -97,6 +97,12 @@ esp_err_t muse_settings_init(void);
 uint8_t muse_settings_product_u8(const char *key, uint8_t def);
 void muse_settings_set_product_u8(const char *key, uint8_t v);
 
+/* TTS automatic-fallback opt-in (default on). The TTS policy owns this key in
+ * its own "muse_tts" NVS namespace (muse_tts_policy_set_autofb / _autofb_enabled);
+ * Settings' Sound & voice row writes it through that accessor, not the product
+ * store, so it persists with the other TTS preferences. */
+#define MUSE_SETTING_KEY_TTS_AUTOFB "autofb"
+
 void muse_settings_set_listener(muse_setting_cb_t cb);
 #if CONFIG_MUSE_AVATAR_SYNC
 muse_avatar_source_t muse_settings_avatar_source(void);
@@ -126,6 +132,21 @@ void muse_settings_set_observer(muse_setting_cb_t cb);
 void muse_settings_set_token_observer(void (*cb)(bool stored));
 
 int muse_settings_volume(void);         /* 0..100 */
+/* The one reply-volume clamp every UI path shares (control bar and settings):
+ * 0 mutes, non-zero steps land in min-audible..max-clean (C-07/C-08, 待标定). */
+#define MUSE_VOL_STEP_PCT 6     /* ~6% steps / 17 levels, SPEC §6.2 (待标定) */
+#define MUSE_VOL_MIN_PCT  12    /* lowest audible non-zero level, C-07 (待标定) */
+#define MUSE_VOL_MAX_PCT  90    /* max non-distorting level, C-08 (待标定) */
+static inline int muse_settings_volume_clamp(int raw)
+{
+    if (raw <= 0) {
+        return 0;   /* 0 = mute, linked to speaker off (replies turn to text) */
+    }
+    int v = ((raw + MUSE_VOL_STEP_PCT / 2) / MUSE_VOL_STEP_PCT) * MUSE_VOL_STEP_PCT;
+    if (v < MUSE_VOL_MIN_PCT) v = MUSE_VOL_MIN_PCT;
+    if (v > MUSE_VOL_MAX_PCT) v = MUSE_VOL_MAX_PCT;
+    return v;
+}
 bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* muse_settings_brightness_min()..100 */

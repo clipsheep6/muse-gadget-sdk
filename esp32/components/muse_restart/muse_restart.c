@@ -162,7 +162,7 @@ void muse_restart_log_boot(const char *tag)
 
 esp_err_t esp_iris_mark_planned_restart(void) __attribute__((weak));
 
-static void (*s_pre[2])(void);   /* mg_ble's link close, then the owner wipe's last sweep (main/owner_data.c) */
+static void (*s_pre[3])(void);   /* board display-quiet, mg_ble's link close, then the owner wipe's last sweep (main/owner_data.c) */
 static volatile bool s_pre_ran;
 static void (*volatile s_drain)(void);   /* main/app.c's wait for a device token refresh under way */
 

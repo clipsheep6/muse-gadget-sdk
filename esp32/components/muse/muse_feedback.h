@@ -91,7 +91,9 @@ void muse_feedback_emit(muse_feedback_event_t ev);
 
 /* Voice task only, speaker idle: plays the earcon muse_feedback_emit()
  * queued (latest wins), re-checking the policy at play time. Blocking for
- * the earcon's duration (<200 ms). P1-T6 wires the call sites. */
+ * the earcon's duration (<200 ms). Wired on the voice task's idle pass and
+ * reply wait (muse_voice.c): THINKING/TURN_END/ERROR/REPLY_ARRIVED and the
+ * control-bar boundary cues. */
 void muse_feedback_service(void);
 
 /* Voice task only: plays the listen-start earcon synchronously and returns
@@ -110,6 +112,7 @@ size_t muse_feedback_render(muse_feedback_event_t ev, int16_t *out, size_t cap);
  * (FR-16). The explicit flag is RAM-only; Settings persistence is P1-T10. */
 void muse_feedback_set_silent(bool silent);
 bool muse_feedback_silent(void);
+bool muse_feedback_silent_switch(void);   /* user's own flag, for the settings switch */
 
 /* DND (F1): mutes ambient notification sound only; an active PTT turn's
  * reply is never suppressed. RAM-only; persistence is P1-T10. */

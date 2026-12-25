@@ -73,6 +73,8 @@ MUSE_INCREMENTAL=1 tools/muse/board.sh build <board>
 ## 6. 验证梯（由快到慢、由离线到联网）
 
 1. **host 测试**（秒级）：`python3 -m unittest discover -s tests -p 'test_*.py'`。
+   例行验证跑改动模块的定向测试即可；穷举/组合/fuzz 型用例按需（改到相关子系统）
+   或发布前跑，不进入每次例行验证（见 TESTING 开头口径）。
 2. **sim 截图**（LVGL 渲染 <0.1s vs flash+boot 60–110s/板）：见 TESTING §3。
 3. **构建 + 四门禁**：board.sh 挂钩，rc=0 即全过；另跑 fail-open 尺寸趋势。
 4. **flash + boot**：人批准 + 备份门控；0 panic / 全链路起。
@@ -87,3 +89,9 @@ MUSE_INCREMENTAL=1 tools/muse/board.sh build <board>
 checklist」同源：无证据（file:line + 输入→路径→错误结果）不算发现；扫兄弟
 位置不只修单点；安全/真 bug/易缺陷代码挡合并，风格永不挡；nit ≤5；
 **缺失/跳过/失败的检查本身是发现**（未做不宣称通过）；跟进评审先核旧发现再审增量。
+
+## 8. 上游修复采纳（近期）
+
+按 [FORK_WORKFLOW.md](FORK_WORKFLOW.md) §2 流水线 cherry-pick 的上游修复（保留出处，上游合并后整笔 drop）：
+- **上游 #739**：延迟 BLE 断开现在绑定到它被请求的那条链路（`ble_server_delayed_disconnect(link, ms)`），不再误断别的连接；无会话的配网失败会丢掉它正在处理的那条链路（先读链路再清存储）。
+- **上游 #928**：关机/重启时停掉应用正在播的声音，并拒绝新的播放请求。

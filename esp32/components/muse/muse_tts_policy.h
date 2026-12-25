@@ -114,7 +114,10 @@ bool muse_tts_policy_voice_valid(const char *id);
 
 /* Switches to a fallback provider that FOLLOWS the primary's authorization:
  * it inherits the primary's notice acknowledgment, so no second notice is
- * asked (SPEC §8.1 备用授权). Persisted like set_provider. */
+ * asked (SPEC §8.1 备用授权). The switch is RAM-only: the user's manual primary
+ * stays persisted ("prov"), so a transient outage never permanently loses it —
+ * a reboot restores the primary and a manual set_provider overrides. The
+ * inherited consent is persisted per provider. */
 void muse_tts_policy_set_fallback(const char *name);
 
 /* The standby fallback provider (persisted; "" = none). After
@@ -130,6 +133,13 @@ const char *muse_tts_policy_fallback_provider(void);
 /* True once the automatic switch happened, until a manual set_provider (or
  * reboot). For Settings' status note; the switch itself is in the log. */
 bool muse_tts_policy_fallback_engaged(void);
+
+/* The automatic-fallback opt-in (NVS "autofb" in the policy's namespace,
+ * default on). Off: a primary failure stays captions — note_failure never
+ * switches to the backup provider. On: the RAM-only transient fallback above.
+ * The toggle is the user's control; no consent re-arm or restore machinery. */
+void muse_tts_policy_set_autofb(bool on);
+bool muse_tts_policy_autofb_enabled(void);
 
 /* True while the active provider still needs its first-use notice: start()
  * declines (captions) and no reply text is sent to the third party. */

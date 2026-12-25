@@ -30,6 +30,7 @@
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "muse_feedback.h"   /* the low-cell ambient cue (feedback contract) */
 #if CONFIG_PM_ENABLE
 #include "esp_pm.h"
 #endif
@@ -569,6 +570,7 @@ static void check_low(const muse_power_t *p)
             return;
         }
         s_low.toasted = true;
+        muse_feedback_emit(MUSE_FB_LOW_BATTERY);   /* the ambient low-cell cue, once per episode */
     }
     uint32_t caption = muse_ui_notify_low_battery_owned(p->battery_pct, now);
     if (now == MUSE_BATTERY_LEVEL_CRITICAL) {

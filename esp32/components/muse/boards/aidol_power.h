@@ -29,6 +29,7 @@ extern "C" {
 esp_err_t aidol_power_read(muse_power_t *out);
 void aidol_power_preflight(void);
 esp_err_t aidol_power_off(void);
+esp_err_t aidol_power_off_low_battery(void);
 
 #ifdef __cplusplus
 }

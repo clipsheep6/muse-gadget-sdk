@@ -358,6 +358,9 @@ static int esp_codec_dev_open(esp_codec_dev_handle_t h, esp_codec_dev_sample_inf
 }
 static int esp_codec_dev_close(esp_codec_dev_handle_t h) { char b[16]; snprintf(b, sizeof(b), "close-%s", who(h)); note(b); return 0; }
 static int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t h, int v) { assert(h == &spk_dev); char b[16]; snprintf(b, sizeof(b), "vol%d", v); note(b); return 0; }
+static int esp_codec_dev_set_out_mute(esp_codec_dev_handle_t h, bool m) { assert(h == &spk_dev); note(m ? "mute1" : "mute0"); return 0; }
+static int esp_codec_dev_write(esp_codec_dev_handle_t h, const void *b, int n) { (void)h; (void)b; (void)n; return 0; }
+static void vTaskDelay(unsigned t) { (void)t; }
 static int esp_codec_dev_set_in_gain(esp_codec_dev_handle_t h, float db) { assert(h == &mic_dev); char b[16]; snprintf(b, sizeof(b), "gain%d", (int)db); note(b); return 0; }
 static int muse_settings_volume(void) { return 70; }
 static int muse_settings_mic_gain(void) { return 24; }
@@ -391,6 +394,7 @@ static esp_codec_dev_handle_t s_mic;
 static bool s_open;
 static bool s_want_open;
 static bool s_short;
+static int s_vol;
 static volatile int s_mic_gain_override = -1;
 static volatile bool s_mic_gain_dirty;
 #define MUSE_MIC_GAIN_MAX 36
@@ -406,7 +410,8 @@ static fake_dma_t dma_budget(void) { fake_dma_t b = { 960, 12512 }; return b; }
 /* The speaker's speech chain (the ESP-Mosaico's, test_muse_spk_dsp.py): none on this board. */
 static void speech_chain_init(void) {}
 ''' + "\n".join(function(audio, n) for n in (
-            "lock", "unlock", "codec_power", "codecs_reachable", "apply_volume", "muse_audio_mic_gain", "apply_mic_gain", "open_codecs",
+            "lock", "unlock", "codec_power", "amp_power", "codecs_reachable", "apply_volume", "muse_audio_mic_gain", "apply_mic_gain", "open_codecs",
+            "anti_pop_on_locked", "anti_pop_off_locked",
             "muse_audio_set_volume", "muse_audio_set_mic_gain", "muse_audio_mic_gain_override", "muse_audio_init", "open_locked",
             "muse_audio_power")) + r'''
 static void expect(const char *want) {
@@ -416,39 +421,39 @@ static void expect(const char *want) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     int test = atoi(argv[1]);
-    s_spk = &spk_dev; s_mic = &mic_dev; s_open = true; s_lock = xSemaphoreCreateMutex();
+    s_spk = &spk_dev; s_mic = &mic_dev; s_open = true; s_vol = 70; s_lock = xSemaphoreCreateMutex();
     if (test == 0) {   /* rest and wake: supply around close and open, settings reapplied */
         muse_audio_power(false);
-        expect("amp-off close-spk close-mic rail-off ");
+        expect("vol52 vol35 vol17 vol0 mute1 amp-off close-spk close-mic rail-off ");
         muse_audio_set_volume(40); muse_audio_set_mic_gain(30);
         expect("");                                  /* unpowered: nothing reaches the codec */
         muse_audio_power(false); expect("");
         muse_audio_power(true);
-        expect("rail-on open-spk open-mic vol70 gain24 amp-on ");
+        expect("rail-on amp-off open-spk mute1 vol0 open-mic amp-on vol17 vol35 vol52 vol70 mute0 gain24 ");
         muse_audio_set_volume(40); muse_audio_set_mic_gain(30);
         expect("vol40 gain30 ");
         assert(!locked);
     } else if (test == 1) {   /* a failed open leaves it closed: setters still skip, the next wake retries */
         muse_audio_power(false); ev[0] = 0; mic_fail = 1;
         muse_audio_power(true);
-        expect("rail-on open-spk open-mic close-spk rail-off ");   /* supply off again, amp never on */
+        expect("rail-on amp-off open-spk mute1 vol0 open-mic close-spk rail-off ");   /* supply off again, amp never on */
         assert(!s_open && !locked);
         muse_audio_set_volume(40); expect("");
         mic_fail = 0; spk_fail = 1; muse_audio_power(true);
-        expect("rail-on open-spk rail-off ");
+        expect("rail-on amp-off open-spk rail-off ");
         assert(!s_open);
         spk_fail = 0; muse_audio_power(true);
-        expect("rail-on open-spk open-mic vol70 gain24 amp-on ");
+        expect("rail-on amp-off open-spk mute1 vol0 open-mic amp-on vol17 vol35 vol52 vol70 mute0 gain24 ");
         assert(s_open);
     } else if (test == 3) {   /* init: rail first, codecs opened and set */
         s_spk = s_mic = NULL; s_open = false; s_lock = NULL; lock_ops = 0;
         assert(muse_audio_init(50, 20) == ESP_OK);
-        expect("rail-on audio-init open-spk open-mic vol50 gain20 ");
+        expect("rail-on audio-init open-spk mute1 vol0 open-mic amp-on vol12 vol25 vol37 vol50 mute0 vol50 gain20 ");
         assert(s_open && !locked);
     } else if (test == 4) {   /* init failures after the rail went on: each takes it down again */
         int cases[][4] = { { -5, 0, 0, -5 }, { 0, 1, 0, ESP_FAIL }, { 0, 0, 1, ESP_FAIL } };
         const char *want[] = { "rail-on audio-init rail-off ", "rail-on audio-init rail-off ",
-                               "rail-on audio-init open-spk open-mic close-spk rail-off " };
+                               "rail-on audio-init open-spk mute1 vol0 open-mic close-spk rail-off " };
         for (int i = 0; i < 3; i++) {
             s_spk = s_mic = NULL; s_open = false; s_lock = NULL; lock_ops = 0;
             init_err = cases[i][0]; init_null = cases[i][1]; mic_fail = cases[i][2];
@@ -471,18 +476,18 @@ int main(int argc, char **argv) {
         assert(s_mic_gain_dirty && muse_audio_mic_gain() == 15);
         muse_audio_power(false); ev[0] = 0;
         muse_audio_power(true);
-        expect("rail-on open-spk open-mic vol70 gain15 amp-on ");   /* a wake keeps the connection's gain */
+        expect("rail-on amp-off open-spk mute1 vol0 open-mic amp-on vol17 vol35 vol52 vol70 mute0 gain15 ");   /* a wake keeps the connection's gain */
         muse_audio_mic_gain_override(99); assert(muse_audio_mic_gain() == MUSE_MIC_GAIN_MAX);
         muse_audio_mic_gain_override(-1);            /* the connection ended */
         assert(muse_audio_mic_gain() == 24);
         muse_audio_power(false); ev[0] = 0;
         muse_audio_power(true);
-        expect("rail-on open-spk open-mic vol70 gain24 amp-on ");   /* the user's (tuned) gain again */
+        expect("rail-on amp-off open-spk mute1 vol0 open-mic amp-on vol17 vol35 vol52 vol70 mute0 gain24 ");   /* the user's (tuned) gain again */
     } else {   /* other boards (no codec_power): unchanged, setters reach a closed codec as before */
         board.codec_power = NULL;
-        muse_audio_power(false); expect("amp-off close-spk close-mic ");
+        muse_audio_power(false); expect("vol52 vol35 vol17 vol0 mute1 amp-off close-spk close-mic ");
         muse_audio_set_volume(40); muse_audio_set_mic_gain(30); expect("vol40 gain30 ");
-        muse_audio_power(true); expect("open-spk open-mic vol70 gain24 amp-on ");
+        muse_audio_power(true); expect("amp-off open-spk mute1 vol0 open-mic amp-on vol17 vol35 vol52 vol70 mute0 gain24 ");
     }
     return 0;
 }

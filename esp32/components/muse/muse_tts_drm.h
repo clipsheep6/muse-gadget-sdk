@@ -27,6 +27,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -34,8 +35,10 @@ extern "C" {
 #endif
 
 /* Writes the v2 token for unix_s (UTC seconds) into out: 81 chars + NUL.
- * out must hold at least 82 bytes. */
-void muse_tts_drm_token(uint64_t unix_s, char *out);
+ * out must hold at least 82 bytes. Returns false on allocation failure (out
+ * untouched) so the caller fails the request explicitly, never sends a token
+ * that is guaranteed to 403. */
+bool muse_tts_drm_token(uint64_t unix_s, char *out);
 
 #ifdef __cplusplus
 }

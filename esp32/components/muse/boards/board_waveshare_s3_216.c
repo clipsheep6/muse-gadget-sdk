@@ -30,11 +30,21 @@
 #include "bsp/esp-bsp.h"
 #include "bsp/touch.h"
 #include "driver/gpio.h"
+#include "driver/i2s_std.h"
+#include "driver/rtc_io.h"
+#include "driver/spi_master.h"
+#include "es7210_adc.h"
+#include "es8311_codec.h"
 #include "esp_check.h"
+#include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "muse_audio.h"
@@ -46,6 +56,8 @@
 #include "muse_mem.h"
 #include "muse_pmu.h"
 #include "muse_lvgl_hold.h"
+#include "muse_settings.h"
+#include "muse_ui.h"
 #include "pcf85063.h"
 #if CONFIG_MUSE_216_AEC_FRONTEND
 #include "s3_216_afe.h"
@@ -76,9 +88,30 @@ static esp_err_t early_power(muse_cd_reading_t *out)
     return muse_pmu_early(bsp_i2c_get_handle(), out);
 }
 
+/* deep_sleep() held these pads and routed the wake keys to RTC; a wake boots
+ * here (init, or SAFE's safe_init) and takes them back. On a plain power-on
+ * nothing is held and every call is a no-op. */
+static void sleep_hold_release(void)
+{
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(BSP_POWER_AMP_IO);
+    gpio_hold_dis(BSP_LCD_RST);
+    gpio_hold_dis(BSP_LCD_TOUCH_RST);
+    rtc_gpio_deinit(KEY_GPIO);
+    rtc_gpio_deinit(GPIO_NUM_0);
+}
+
 static esp_err_t init(void)
 {
+    sleep_hold_release();
     ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
+    /* Speaker PA enable, off until muse_audio's anti-pop sequence raises it
+     * (audio_power). Both audio paths create the ES8311 with pa_pin =
+     * GPIO_NUM_NC, so the driver never drives it; this holds it low through
+     * the codec supply ramp and open transient. */
+    const gpio_config_t pa = { .pin_bit_mask = 1ULL << BSP_POWER_AMP_IO, .mode = GPIO_MODE_OUTPUT };
+    ESP_RETURN_ON_ERROR(gpio_config(&pa), TAG, "PA");
+    gpio_set_level(BSP_POWER_AMP_IO, 0);
     /* RTC on the shared bus (SPEC §7.2): a failure leaves the software clock;
      * tried before the PMU, whose own failure returns early below. */
     if (pcf85063_init(bsp_i2c_get_handle()) != ESP_OK) {
@@ -119,14 +152,98 @@ static void round_area(lv_event_t *e)
     a->y2 |= 1;
 }
 
+/* The BSP's CO5300 init list (BSP 2.0.1 lcd_init_cmds), held dark: brightness
+ * 0x51=0 instead of 0xFF, and no display-on (0x29) at the end. The BSP's own
+ * list lights the panel at full brightness inside esp_lcd_panel_init() and
+ * then waits 600 ms before returning, so random power-on GRAM shows until
+ * LVGL's first frame (the boot flash). Here the panel stays off and dark
+ * until the first frame is in GRAM (display_start). */
+static const co5300_lcd_init_cmd_t lcd_init_cmds[] = {
+    {0x11, (uint8_t[]){0x00}, 0, 600},   /* sleep out, the BSP's settle */
+    {0xFE, (uint8_t[]){0x20}, 1, 0},
+    {0x19, (uint8_t[]){0x10}, 1, 0},
+    {0x1C, (uint8_t[]){0xA0}, 1, 0},
+    {0xFE, (uint8_t[]){0x00}, 1, 0},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x35, (uint8_t[]){0x00}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 0},
+    {0x51, (uint8_t[]){0x00}, 1, 0},
+    {0x63, (uint8_t[]){0xFF}, 1, 0},
+    {0x2A, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xDF}, 4, 0},
+    {0x36, (uint8_t[]){0xA0}, 1, 0},
+};
+
+/* bsp_display_new() less its light-up: the same QSPI bus, IO and CO5300, but
+ * the init list above keeps the panel dark (display off, brightness 0). */
+static esp_err_t panel_new(esp_lcd_panel_handle_t *ret_panel)
+{
+    const spi_bus_config_t bus =
+        CO5300_PANEL_BUS_QSPI_CONFIG(BSP_LCD_PCLK, BSP_LCD_DATA0, BSP_LCD_DATA1, BSP_LCD_DATA2, BSP_LCD_DATA3,
+                                     LCD_CHUNK_BYTES);
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(BSP_LCD_SPI_NUM, &bus, SPI_DMA_CH_AUTO), TAG, "spi bus");
+    esp_err_t ret = ESP_OK;
+    esp_lcd_panel_io_spi_config_t io_cfg = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
+    io_cfg.trans_queue_depth = 3;   /* as the BSP sets it */
+    ESP_GOTO_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_NUM, &io_cfg, &s_io),
+                      fail_bus, TAG, "panel io");
+    co5300_vendor_config_t vendor_cfg = {
+        .init_cmds = lcd_init_cmds,
+        .init_cmds_size = sizeof(lcd_init_cmds) / sizeof(lcd_init_cmds[0]),
+        .flags.use_qspi_interface = 1,
+    };
+    const esp_lcd_panel_dev_config_t panel_cfg = {
+        .reset_gpio_num = BSP_LCD_RST,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+        .vendor_config = &vendor_cfg,
+    };
+    ESP_GOTO_ON_ERROR(esp_lcd_new_panel_co5300(s_io, &panel_cfg, ret_panel), fail_io, TAG, "co5300");
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_reset(*ret_panel), fail_panel, TAG, "panel reset");
+    ESP_GOTO_ON_ERROR(esp_lcd_panel_init(*ret_panel), fail_panel, TAG, "panel init");
+    return ESP_OK;
+
+    /* A late failure must not leak the bus and its DMA on the retry path. */
+fail_panel:
+    esp_lcd_panel_del(*ret_panel);
+    *ret_panel = NULL;
+fail_io:
+    esp_lcd_panel_io_del(s_io);
+    s_io = NULL;
+fail_bus:
+    spi_bus_free(BSP_LCD_SPI_NUM);
+    return ret;
+}
+
+/* Display-on (0x29), sent between bands once the first frame is in GRAM.
+ * Checked and retried: a lost write here leaves the panel permanently dark
+ * (the wake path re-asserts it too). */
+static void send_display_on(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 3; i++) {
+        if (esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x29 << 8), NULL, 0) == ESP_OK) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGE(TAG, "display-on (0x29) failed: panel stays dark");
+}
+
+static void set_brightness(int pct);   /* below, beside the other panel hooks */
+static bool display_lock(int timeout_ms);
+
 /*
- * bsp_display_start(), less its draw buffers: the BSP's are PSRAM, and every
- * flush from them needs a fresh 46 KB internal DMA bounce buffer, which can't
- * be had once Wi-Fi and BLE are up. The bands go out through two fixed 7 KB
- * internal buffers instead; 9 KB ones left 1 KB free while Wi-Fi joined.
+ * bsp_display_start(), less its draw buffers and its light-up: the BSP's are
+ * PSRAM, and every flush from them needs a fresh 46 KB internal DMA bounce
+ * buffer, which can't be had once Wi-Fi and BLE are up. The bands go out
+ * through two fixed 7 KB internal buffers instead; 9 KB ones left 1 KB free
+ * while Wi-Fi joined. The panel lights only after the first frame is flushed.
  */
 static lv_display_t *display_start(lv_indev_t **touch)
 {
+    const int64_t t0 = esp_timer_get_time();
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
     adapter_cfg.task_priority = MUSE_UI_PRIORITY;
@@ -135,10 +252,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     }
 
     esp_lcd_panel_handle_t panel;
-    const bsp_display_config_t panel_cfg = {
-        .max_transfer_sz = LCD_CHUNK_BYTES,
-    };
-    if (bsp_display_new(&panel_cfg, &panel, &s_io) != ESP_OK) {
+    if (panel_new(&panel) != ESP_OK) {
         return NULL;
     }
 
@@ -173,6 +287,30 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
     }
+
+    /* First frame into GRAM before the panel lights: a black screen (the UI
+     * screens build after this), so boot shows black -> UI, never random
+     * GRAM. lv_refr_now flushes synchronously under the LVGL lock; its last
+     * piece may still be on the bus, so the light-up goes through
+     * muse_lcd_bands_run, which runs only after every queued band has gone. */
+    if (display_lock(-1)) {
+        lv_obj_t *scr = lv_screen_active();
+        lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+        lv_refr_now(disp);
+        esp_lv_adapter_unlock();
+        /* The person's setting (FSM default 70 until one is chosen), the same
+         * value the UI's frame tick applies next: no second brightness step. */
+        const int pct = muse_settings_brightness();
+        set_brightness(pct);
+        muse_lcd_bands_run(send_display_on, NULL);
+        ESP_LOGI(TAG, "first frame flushed, panel on (%d%%, %d ms)", pct,
+                 (int)((esp_timer_get_time() - t0) / 1000));
+    } else {
+        /* No black frame in GRAM: lighting now would show random power-on
+         * GRAM (the boot flash this path removes). Stay dark. */
+        ESP_LOGE(TAG, "first-frame lock failed: panel left dark");
+    }
     return disp;
 }
 
@@ -184,7 +322,9 @@ static bool display_lock(int timeout_ms)
 static void send_brightness(void *level)
 {
     /* CO5300 "write display brightness" (0x51), as the BSP sends it. */
-    esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), level, 1);
+    if (esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x51 << 8), level, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "brightness write failed");
+    }
 }
 
 static void set_brightness(int pct)
@@ -205,6 +345,11 @@ static void panel_sleep(bool sleep)
 {
     muse_lcd_bands_run(send_sleep, &sleep);
     vTaskDelay(pdMS_TO_TICKS(120)); /* settle before the next command */
+    if (!sleep) {
+        /* Wake re-asserts display-on: SLPOUT alone leaves a display-off panel
+         * dark, so a boot light-up lost to a skipped bands job recovers here. */
+        muse_lcd_bands_run(send_display_on, NULL);
+    }
 }
 
 /*
@@ -240,6 +385,99 @@ static bool bsp_dma_fits(void)
     const size_t free = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     return muse_audio_dma_fits(&open, free, largest) && free >= init.need + open.need;
+}
+
+/* Board-local stand-in for bsp_audio_codec_speaker_init() +
+ * bsp_audio_codec_microphone_init(). The BSP hardcodes pa_pin =
+ * BSP_POWER_AMP_IO, so the ES8311 driver enables the PA inside
+ * esp_codec_dev_open — before muse_audio can mute — and the DAC's post-open DC
+ * transient reaches the speaker (the power-on pop). This mirrors the BSP's I2S
+ * and codec setup but leaves the PA to the audio_power hook (pa_pin =
+ * GPIO_NUM_NC). The BSP keeps its I2S handles private (no getter), so the
+ * channels are owned here; I2C stays on the BSP bus (bsp_i2c_get_handle). */
+static esp_err_t bsp_fallback_codecs(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
+{
+    *spk = NULL;
+    *mic = NULL;
+    i2s_chan_handle_t tx = NULL, rx = NULL;
+    const audio_codec_data_if_t *data_if = NULL;
+    const audio_codec_ctrl_if_t *dac_ctrl = NULL, *adc_ctrl = NULL;
+    const audio_codec_gpio_if_t *gpio_if = NULL;
+    const audio_codec_if_t *dac = NULL, *adc = NULL;
+    bool tx_on = false, rx_on = false;
+    esp_err_t ret = ESP_OK;
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true;
+    ESP_GOTO_ON_ERROR(i2s_new_channel(&chan_cfg, &tx, &rx), fail, TAG, "i2s channel");
+    /* Mono duplex at ESP-IDF's default 6x240, as the BSP inits it; muse_audio
+     * reopens stereo at 16 kHz (bsp_dma_fits budgets both). */
+    const i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(22050),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = BSP_I2S_MCLK,
+            .bclk = BSP_I2S_SCLK,
+            .ws = BSP_I2S_LCLK,
+            .dout = BSP_I2S_DOUT,
+            .din = BSP_I2S_DSIN,
+        },
+    };
+    ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(tx, &std_cfg), fail, TAG, "i2s tx");
+    ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(rx, &std_cfg), fail, TAG, "i2s rx");
+    ESP_GOTO_ON_ERROR(i2s_channel_enable(tx), fail, TAG, "i2s tx on");
+    tx_on = true;
+    ESP_GOTO_ON_ERROR(i2s_channel_enable(rx), fail, TAG, "i2s rx on");
+    rx_on = true;
+
+    data_if = audio_codec_new_i2s_data(&(audio_codec_i2s_cfg_t){
+        .port = CONFIG_BSP_I2S_NUM, .rx_handle = rx, .tx_handle = tx });
+    dac_ctrl = audio_codec_new_i2c_ctrl(&(audio_codec_i2c_cfg_t){
+        .port = BSP_I2C_NUM, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = bsp_i2c_get_handle() });
+    adc_ctrl = audio_codec_new_i2c_ctrl(&(audio_codec_i2c_cfg_t){
+        .port = BSP_I2C_NUM, .addr = ES7210_CODEC_DEFAULT_ADDR, .bus_handle = bsp_i2c_get_handle() });
+    gpio_if = audio_codec_new_gpio();
+    ESP_GOTO_ON_FALSE(data_if && dac_ctrl && adc_ctrl && gpio_if, ESP_ERR_NO_MEM, fail, TAG, "codec interfaces");
+
+    dac = es8311_codec_new(&(es8311_codec_cfg_t){
+        .ctrl_if = dac_ctrl,
+        .gpio_if = gpio_if,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .pa_pin = GPIO_NUM_NC,   /* audio_power owns the PA (anti-pop), not the driver */
+        .pa_reverted = false,
+        .master_mode = false,
+        .use_mclk = true,
+        .hw_gain = { .pa_voltage = 5.0, .codec_dac_voltage = 3.3 },
+    });
+    ESP_GOTO_ON_FALSE(dac, ESP_FAIL, fail, TAG, "ES8311 not responding");
+    /* mic_selected 0: the driver defaults to MIC1 | MIC2, as the BSP leaves it. */
+    adc = es7210_codec_new(&(es7210_codec_cfg_t){ .ctrl_if = adc_ctrl });
+    ESP_GOTO_ON_FALSE(adc, ESP_FAIL, fail, TAG, "ES7210 not responding");
+
+    *spk = esp_codec_dev_new(&(esp_codec_dev_cfg_t){
+        .dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = dac, .data_if = data_if });
+    *mic = esp_codec_dev_new(&(esp_codec_dev_cfg_t){
+        .dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = adc, .data_if = data_if });
+    ESP_GOTO_ON_FALSE(*spk && *mic, ESP_FAIL, fail, TAG, "codec devices");
+    return ESP_OK;
+
+fail:
+    /* Reverse order: devices, codec interfaces, gpio/ctrl/data, then channels. */
+    if (*spk) esp_codec_dev_delete(*spk);
+    if (*mic) esp_codec_dev_delete(*mic);
+    *spk = NULL;
+    *mic = NULL;
+    if (adc) audio_codec_delete_codec_if(adc);
+    if (dac) audio_codec_delete_codec_if(dac);
+    if (gpio_if) audio_codec_delete_gpio_if(gpio_if);
+    if (adc_ctrl) audio_codec_delete_ctrl_if(adc_ctrl);
+    if (dac_ctrl) audio_codec_delete_ctrl_if(dac_ctrl);
+    if (data_if) audio_codec_delete_data_if(data_if);
+    if (rx_on) i2s_channel_disable(rx);
+    if (tx_on) i2s_channel_disable(tx);
+    if (rx) i2s_del_channel(rx);
+    if (tx) i2s_del_channel(tx);
+    return ret;
 }
 
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
@@ -278,12 +516,11 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
         ESP_LOGE(TAG, "audio unavailable: BSP DMA budget doesn't fit; voice stays off");
         return ESP_FAIL;
     }
-    *spk = bsp_audio_codec_speaker_init();
-    *mic = bsp_audio_codec_microphone_init();
-    if (*spk && *mic) {
-        muse_audio_dma_probe("audio up (BSP)");
+    esp_err_t err = bsp_fallback_codecs(spk, mic);
+    if (err == ESP_OK) {
+        muse_audio_dma_probe("audio up (BSP fallback)");
     }
-    return *spk && *mic ? ESP_OK : ESP_FAIL;
+    return err;
 }
 
 static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
@@ -294,16 +531,23 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
     esp_codec_dev_set_in_gain(mic, db == 33 ? 34.5f : (float)db);
 }
 
+/* Speaker PA (BSP_POWER_AMP_IO, GPIO46, active high). muse_audio's anti-pop
+ * sequence calls this on after the DAC settles and off before the codecs
+ * close; init() holds it low until then. */
+static void audio_power(bool on)
+{
+    gpio_set_level(BSP_POWER_AMP_IO, on ? 1 : 0);
+}
+
 /* KEY3 and PWR: KEY3 alone talks. PWR is the power key only (PRD §5.2): its
  * latched edges go to the product key roles as POWER (exit talk), never into
- * talk. The PMU latch is still polled for the shutdown interlock — a hold can
- * outlast the PMU's hold-off, so while PWR is held the PMU must not power off.
+ * talk. The PMU latch is polled so a long PWR hold powers off through the PMU
+ * (shutdown stays enabled — PWR is power here, not a talk key).
  * A click (both edges in one read, or a press and release between polls) is
  * reported as POWER press + release in one poll. */
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
-    static bool pwr_held;
     unsigned edges = 0;
     /* PWR only reaches the PMU, as on the 1.75. */
     if (muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
@@ -312,17 +556,17 @@ static unsigned poll_buttons(void)
             /* Both edges in one read: a whole press since the last (a click
              * between PMU reads, or while wait_buttons slept on KEY3/BOOT). */
             edges |= MUSE_BTN_POWER_PRESS | MUSE_BTN_POWER_RELEASE;
-            pwr_held = false;
         } else if (pmu & MUSE_PMU_KEY_PRESS) {
             edges |= MUSE_BTN_POWER_PRESS;
-            pwr_held = true;
         } else if (pmu & MUSE_PMU_KEY_RELEASE) {
             edges |= MUSE_BTN_POWER_RELEASE;
-            pwr_held = false;
         }
-        /* Held, PWR mustn't power off (the interlock the talk mapping had). */
+        /* PWR is the power key here (KEY3 talks, PRD §5.2): a long hold SHOULD
+         * power off through the PMU. The talk-interlock other boards apply (PWR
+         * is their talk key) would defeat hardware off, so keep shutdown enabled
+         * (UX review D2). */
         if (pmu & (MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE))
-            (void)muse_pmu_set_key_shutdown(!pwr_held);   /* logs if it can't */
+            (void)muse_pmu_set_key_shutdown(true);   /* logs if it can't */
     }
     edges |= muse_input_press_seen_for(muse_gpio_button_poll(&s_key));   /* KEY3 is talk */
     edges |= muse_input_press_seen_for(muse_gpio_button_poll(&s_boot) << 2); /* BOOT is aux */
@@ -348,6 +592,61 @@ static bool safe_key(void)
     return muse_gpio_safe_key(KEY_GPIO, true);
 }
 
+/* SAFE skips init(); a boot into SAFE after a deep sleep still needs the
+ * held pads and the RTC-routed wake keys back (the SAFE key reads KEY3 raw). */
+static esp_err_t safe_init(void)
+{
+    sleep_hold_release();
+    return ESP_OK;
+}
+
+/*
+ * The long-idle tier (muse_board_t.deep_sleep, muse_deepsleep.h): the input
+ * task calls this after a long continuous rest on battery — display paused
+ * (the AMOLED already in SLPIN, the touch in its deep sleep), voice resting
+ * (codecs closed, PA off), Wi-Fi napping. The chip deep sleeps; KEY3 or BOOT
+ * (both RTC pads) wakes it into a fresh boot, and PWR still reaches the PMU
+ * for a hardware off/on. The AXP2101 and the PCF85063 stay powered. Nothing
+ * in PSRAM needs to survive: framebuffers redraw, avatars reload from flash,
+ * pairing and settings live in NVS.
+ */
+static esp_err_t deep_sleep(void)
+{
+    /* A key still held would wake it at once, or read as a press at boot. */
+    while (gpio_get_level(KEY_GPIO) == 0 || gpio_get_level(GPIO_NUM_0) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    /* The PA off and the panel/touch resets inactive, held through the sleep
+     * so the floating pads can't glitch them (the codecs' A3V3 rail stays:
+     * the PMU keeps its registers across a deep sleep, and init()'s
+     * keep_rails turns nothing back on). */
+    muse_board_pin_hold(BSP_POWER_AMP_IO, 0);
+    muse_board_pin_hold(BSP_LCD_RST, 1);
+    muse_board_pin_hold(BSP_LCD_TOUCH_RST, 1);
+    gpio_hold_en(BSP_POWER_AMP_IO);
+    gpio_hold_en(BSP_LCD_RST);
+    gpio_hold_en(BSP_LCD_TOUCH_RST);
+    gpio_deep_sleep_hold_en();
+    /* The wake keys as RTC inputs, their pull-ups kept through the sleep. */
+    const gpio_num_t wake[2] = { KEY_GPIO, GPIO_NUM_0 };
+    for (int i = 0; i < 2; i++) {
+        rtc_gpio_init(wake[i]);
+        rtc_gpio_set_direction(wake[i], RTC_GPIO_MODE_INPUT_ONLY);
+        rtc_gpio_pullup_en(wake[i]);
+        rtc_gpio_pulldown_dis(wake[i]);
+    }
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext1_wakeup_io(BIT64(KEY_GPIO) | BIT64(GPIO_NUM_0),
+                                                        ESP_EXT1_WAKEUP_ANY_LOW), TAG, "wake keys");
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);   /* the RTC IO pull-ups */
+    /* The flash and PSRAM share VDD_SDIO: off through the sleep; the ROM boot
+     * on wake powers it back. RTC memory stays (the boot guard's record). */
+    esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_OFF);
+    ESP_LOGI(TAG, "deep sleep: KEY3 or BOOT wakes");
+    vTaskDelay(pdMS_TO_TICKS(50));   /* the log line out before the console goes */
+    esp_deep_sleep_start();
+    return ESP_FAIL;   /* still running: deep sleep didn't start */
+}
+
 static const muse_board_t s_board = {
     .name = "Waveshare ESP32-S3-Touch-AMOLED-2.16",
     .oled = true,   /* self-lit panel: Appearance defaults to Dark */
@@ -356,12 +655,16 @@ static const muse_board_t s_board = {
      * conservative 40 px keeps UI text clear of the corners (待标定). */
     .corner_px = 40,
     .talk_button = "key", .aux_button = "boot",
+    /* The face draws a mic icon at talk_hint; make it a real hold-to-talk target
+     * beside KEY3 instead of a dead affordance (UX review N1, as on AIDOL). */
+    .touch_talk = true,
     /* The buttons are on the top edge: BOOT, PWR, KEY3 from the left, seen from
      * the front. Icons sit between the edge and the ring, under KEY3 and BOOT. */
     .talk_hint = { LV_ALIGN_TOP_MID, 113, 6 },
     .aux_hint = { LV_ALIGN_TOP_MID, -113, 6 },
     .frame_ms = 40,
     .init = init,
+    .safe_init = safe_init,
     .display_start = display_start,
     .display_lock = display_lock,
     .display_unlock = esp_lv_adapter_unlock,
@@ -370,6 +673,7 @@ static const muse_board_t s_board = {
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
     .audio_init = audio_init,
+    .audio_power = audio_power,
 #if CONFIG_MUSE_216_AEC_FRONTEND
     /* The front-end owns the mic path: echo-cancelled mono via mic_read, and
      * echo_cancelled lets the shared voice loop open full duplex / barge-in.
@@ -389,6 +693,7 @@ static const muse_board_t s_board = {
     .rtc_write = pcf85063_write_time,
     .charged = MUSE_CHARGED_DONE,   /* the AXP2101's charge-done state */
     .power_off = muse_pmu_power_off,
+    .deep_sleep = deep_sleep,
     .charge_enable = muse_pmu_charge_enable,   /* the AXP2101's REG18[1], verified by readback */
     .battery_shutdown_mv = 3300,   /* USB cold start resumes at 3600 mV. */
     .early_power = early_power,

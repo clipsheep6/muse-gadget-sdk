@@ -128,10 +128,12 @@ dependencies:
     version: "1.2.1"
     rules:
       - if: "$CONFIG{MUSE_BOARD_ID} in [\"seeed_wio_tracker_l2\", \"crowpanel_advance_43\", \"waveshare_s3_lcd7\", \"reterminal_sticky\", \"waveshare_p4_lcd43\", \"m5stack_tab5\"]"
+  # The 216 drives its CO5300 directly (dark boot, board file), not through
+  # bsp_display_new(), whose init lights the panel before the first frame.
   espressif/esp_lcd_co5300:
     version: "^2.2.0"
     rules:
-      - if: "$CONFIG{MUSE_BOARD_ID} in [\"m5stack_stopwatch\", \"m5stack_triviapod\", \"esp_mosaico\", \"waveshare_s3_143\", \"lilygo_s3_amoled_175\", \"seeed_xiao_amoled_205\", \"seeed_xiao_amoled_175\", \"seeed_xiao_amoled_216\"]"
+      - if: "$CONFIG{MUSE_BOARD_ID} in [\"m5stack_stopwatch\", \"m5stack_triviapod\", \"esp_mosaico\", \"waveshare_s3_143\", \"waveshare_s3_216\", \"lilygo_s3_amoled_175\", \"seeed_xiao_amoled_205\", \"seeed_xiao_amoled_175\", \"seeed_xiao_amoled_216\"]"
   espressif/esp_lcd_touch_ft5x06:
     version: "^1.0.6"
     rules:

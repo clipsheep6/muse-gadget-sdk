@@ -250,14 +250,18 @@ struct conn_t {
     int64_t last_rx_us, last_ping_us, last_use_us;
 };
 
+/* s_conn and s_streams stay internal: they sit on the per-chunk socket/audio
+ * path. The cold session state (cached credentials, host, timing marks, the
+ * last caption, subscription ids, withdrawn rows) is EXT_RAM_BSS_ATTR below,
+ * in PSRAM, so it leaves the internal DRAM to the DMA-capable heap. */
 static conn_t s_conn;
 static bool s_connected;
-static muse_account_vm_t s_vm;       /* cached per-VM credentials */
+EXT_RAM_BSS_ATTR static muse_account_vm_t s_vm;       /* cached per-VM credentials */
 static bool s_vm_direct;           /* s_vm.vm_token is the device token itself */
 /* How to authenticate on s_vm: a keyed device's VM gets the device-key
  * handshake (the same driver as the control session), never the keyless
  * one. Holds the device key while s_vm is cached; forget_vm() wipes it. */
-static muse_device_auth_t s_vm_auth;
+EXT_RAM_BSS_ATTR static muse_device_auth_t s_vm_auth;
 static uint16_t s_close_code;      /* code of the last WebSocket close frame */
 /* Constant false without device-key auth (main's Kconfig), so such a build
  * links no device-key handshake. */
@@ -271,7 +275,7 @@ static bool vm_keyed(void)
 }
 /* Where s_vm's credential may go: the provisioned server for device credentials,
  * the Muse setting only for a token entered in Muse. Set with s_vm. */
-static char s_host[(MUSE_DEVICE_HOST_MAX > MUSE_HOST_MAX ? MUSE_DEVICE_HOST_MAX : MUSE_HOST_MAX) + 1];
+EXT_RAM_BSS_ATTR static char s_host[(MUSE_DEVICE_HOST_MAX > MUSE_HOST_MAX ? MUSE_DEVICE_HOST_MAX : MUSE_HOST_MAX) + 1];
 /* When to connect without a turn asking: once Wi-Fi is up, again with backoff
  * if that fails or the connection drops, not after an idle close. */
 static int64_t s_auto_next_us;
@@ -534,8 +538,8 @@ static bool s_mock_running;
 /* Turn milestones, logged together when the turn ends. */
 enum mark_t : uint8_t { M_RELEASE, M_SENT, M_ACK, M_TEXT, M_DONE, M_TTS, M_MP3, M_AUDIO, M_COUNT };
 static const char *const MARK_NAMES[M_COUNT] = { "release", "sent", "ack", "text", "done", "tts", "mp3", "audio" };
-static int64_t s_marks[M_COUNT];
-static char s_reply_shown[EV_TEXT];   /* the pre-speech caption last sent */
+EXT_RAM_BSS_ATTR static int64_t s_marks[M_COUNT];
+EXT_RAM_BSS_ATTR static char s_reply_shown[EV_TEXT];   /* the pre-speech caption last sent */
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #define SENT_PAGE_S 8                 /* how long each page of a touchscreen turn's prompt stays up */
 static char *s_sent;                  /* "SENT: <prompt>" of a touchscreen turn, shown until the reply */
@@ -874,10 +878,26 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
     }
 #endif
     size_t cap = 512 + strlen(id) + strlen(app) + strlen(token) + strlen(s_host);
-    char *req = static_cast<char *>(malloc(cap));
-    if (!req) {
-        return 0;
+    /* Edge error responses carry a ~1.4 KB Proxy-Status header. */
+    const size_t kCap = 4096;
+    /* One grow-only scratch reused across reconnects, for the request then the
+     * response header (they never overlap): a per-cycle malloc/free of ~5 KB
+     * varying-size internal RAM is a fragmentation source. CPU-only, so PSRAM
+     * (psram_alloc falls back to internal on boards without it). Only the
+     * session task connects, so no lock. */
+    static char *s_scratch;
+    static size_t s_scratch_cap;
+    size_t need = cap > kCap ? cap : kCap;
+    if (need > s_scratch_cap) {
+        char *grown = static_cast<char *>(psram_alloc(need));
+        if (!grown) {
+            return 0;
+        }
+        free(s_scratch);
+        s_scratch = grown;
+        s_scratch_cap = need;
     }
+    char *req = s_scratch;
     int len = snprintf(req, cap,
                        "GET " NOISE_PATH "?vm_id=%s%s HTTP/1.1\r\n"
                        "Host: %s\r\n"
@@ -889,16 +909,10 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
                        "\r\n",
                        id, app, s_host, token);
     bool sent = write_all(tls, req, len);
-    free(req);
     if (!sent) {
         return 0;
     }
-    /* Edge error responses carry a ~1.4 KB Proxy-Status header. */
-    const size_t kCap = 4096;
-    char *hdr = static_cast<char *>(malloc(kCap));
-    if (!hdr) {
-        return 0;
-    }
+    char *hdr = s_scratch;
     size_t have = 0;
     int status = 0;
     int64_t deadline = now_us() + IO_TIMEOUT_US;
@@ -931,7 +945,6 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
         code[1] <= '9' && code[2] >= '0' && code[2] <= '9') {
         status = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
     }
-    free(hdr);
     return status;
 }
 
@@ -1319,8 +1332,8 @@ static bool resolve_vm(char *err, size_t err_cap)
  * The subscription follows a turn's own chat (s_turn.sid) from the turn's
  * start, and Settings > Chat's between turns: a chat chosen during a turn or
  * a call takes over once it's over, never under a reply on its way. */
-static char s_sub_sid[MUSE_CHAT_SESSION_MAX + 1];       /* the chat the subscription follows, "" the main */
-static char s_side_missing[MUSE_CHAT_SESSION_MAX + 1];  /* a side chat Muse answered 404 for this boot */
+EXT_RAM_BSS_ATTR static char s_sub_sid[MUSE_CHAT_SESSION_MAX + 1];       /* the chat the subscription follows, "" the main */
+EXT_RAM_BSS_ATTR static char s_side_missing[MUSE_CHAT_SESSION_MAX + 1];  /* a side chat Muse answered 404 for this boot */
 static bool call_busy(void);
 static void turn_fail(const char *why);
 
@@ -2348,7 +2361,7 @@ static bool pending_emptied(const char *id)
 
 /* Messages emptied on purpose and not given text again by a row since (the latest MAX_MSGS), whatever turn they were
  * in: a late live event of one never brings its text back to a picker. */
-static char s_withdrawn[MAX_MSGS][80];
+EXT_RAM_BSS_ATTR static char s_withdrawn[MAX_MSGS][80];
 static int s_nwithdrawn;
 
 static void withdrawn_forget(const char *id)

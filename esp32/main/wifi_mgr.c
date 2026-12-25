@@ -27,6 +27,7 @@
 #include "esp_netif.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
 #include "soc/soc_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -125,7 +126,10 @@ typedef struct {
     uint32_t used;       // when it was last joined, for the room
 } link_net_t;
 static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
-static link_net_t s_link_nets[LINK_NETS];
+// The scan/link caches below are task-only (event/connect/trial-tick contexts,
+// no ISR or DMA) and cold, so they live in PSRAM: that leaves the internal
+// DRAM they used to the DMA-capable heap instead of fragmenting it.
+EXT_RAM_BSS_ATTR static link_net_t s_link_nets[LINK_NETS];
 // The network the station is associated with, as the driver's own
 // association event names it (until it drops): what a connection that gets
 // its address is counted under.
@@ -142,7 +146,7 @@ static SemaphoreHandle_t s_sta_cfg_mutex;
 #define RECONNECT_BACKOFF_MIN_MS 1000
 #define RECONNECT_BACKOFF_MAX_MS 60000
 
-static wifi_scan_entry_t s_cache[MAX_CACHED_SCANS];
+EXT_RAM_BSS_ATTR static wifi_scan_entry_t s_cache[MAX_CACHED_SCANS];
 static int s_cache_count = 0;
 
 // Best-BSSID cache: stores the strongest BSSID seen per SSID from the most
@@ -158,7 +162,7 @@ typedef struct {
     uint8_t authmode;   // the AP's, as heard: a join pins only an AP it can take
 } bssid_cache_entry_t;
 
-static bssid_cache_entry_t s_bssid_cache[MAX_CACHED_SCANS];
+EXT_RAM_BSS_ATTR static bssid_cache_entry_t s_bssid_cache[MAX_CACHED_SCANS];
 static int s_bssid_cache_count = 0;
 
 // The kind of join that takes an AP of this auth mode, as wifi_mgr_connect()'s
@@ -265,7 +269,7 @@ typedef struct {
     uint8_t bssid[6];
     uint32_t name;   // name_hash() of the SSID it broadcast
 } named_ap_t;
-static named_ap_t s_named_aps[SCAN_MAX_RECORDS];
+EXT_RAM_BSS_ATTR static named_ap_t s_named_aps[SCAN_MAX_RECORDS];
 static int s_named_count;
 
 static uint32_t name_hash(const char *ssid, size_t max) {   // FNV-1a
@@ -298,7 +302,7 @@ static uint8_t heard_bit(uint8_t authmode) {
 // one heard least recently goes (a scan notes the networks it lists and
 // keeps last). Under s_bssid_lock.
 #define HEARD_MAX (SCAN_MAX_RECORDS + 24)
-static struct { char ssid[SSID_MAX + 1]; uint8_t kinds; uint32_t heard; } s_heard[HEARD_MAX];
+EXT_RAM_BSS_ATTR static struct { char ssid[SSID_MAX + 1]; uint8_t kinds; uint32_t heard; } s_heard[HEARD_MAX];
 static int s_heard_count;
 static uint32_t s_heard_seq;
 

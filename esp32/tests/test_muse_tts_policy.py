@@ -111,6 +111,9 @@ class MuseTtsPolicy(unittest.TestCase):
     def test_keyed_provider_silent_until_key_set_and_missing_key_falls_back(self):
         self.run_case(1, 17)
 
+    def test_autofb_toggle_gates_the_switch_default_on(self):
+        self.run_case(1, 18)
+
     def test_without_realtime_calls_auto_is_always_b(self):
         self.run_case(0, 0)
         self.run_case(0, 4)

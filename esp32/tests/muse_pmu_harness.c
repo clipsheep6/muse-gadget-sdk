@@ -109,22 +109,29 @@ uint32_t muse_link_prompt_seq(void) { return s_prompt_seq; }
 void muse_input_press_seen_up(uint32_t seq) { s_seen_up = seq; }
 
 /* Init: 10 s hold-off in REG27[3:2], every other bit kept. It leaves REG22
- * and REG10 as they are: boards that don't talk on PWR keep the PMU's own
- * key shutdowns, and those that do turn them on themselves. */
+ * alone (boards that don't talk on PWR keep the PMU's own key shutdowns, and
+ * those that do turn them on themselves). REG10[2], the 16 s PWRON fallback,
+ * is armed whatever earlier firmware left: the wedged-firmware escape. */
 static void init_sets_hold_off_only(void)
 {
     s_regs[IRQ_LEVEL] = 0x31;    /* IRQLEVEL 2.5 s, OFFLEVEL 4 s, ONLEVEL 512 ms */
     s_regs[PWROFF_EN] = 0x05;    /* over-temperature on, restart; key shutdown off */
-    s_regs[COMMON_CFG] = 0x34;   /* 16 s shutdown on */
+    s_regs[COMMON_CFG] = 0x34;   /* 16 s shutdown already on */
     assert(muse_pmu_init(&s_bus, true) == ESP_OK);
     assert(s_regs[IRQ_LEVEL] == 0x3D);
     assert(s_regs[PWROFF_EN] == 0x05 && s_writes[PWROFF_EN] == 0);
-    assert(s_regs[COMMON_CFG] == 0x34 && s_writes[COMMON_CFG] == 0);
+    assert(s_regs[COMMON_CFG] == 0x34 && s_writes[COMMON_CFG] == 0);   /* on: left alone */
     assert(muse_pmu_init(&s_bus, false) == ESP_OK);
     assert(s_writes[PWROFF_EN] == 0 && s_writes[COMMON_CFG] == 0);
+    /* Off (the datasheet default): init arms it, every other bit kept and the
+     * self-clearing command bits never written as 1. */
+    s_regs[COMMON_CFG] = 0x33;   /* 16 s off; command bits as if they read back set */
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    assert(s_regs[COMMON_CFG] == 0x34 && s_writes[COMMON_CFG] == 1);
 }
 
-/* The setter changes REG22[1] and nothing else. */
+/* The setter changes REG22[1] and nothing else in REG22. (REG10[2] now
+ * follows the hold too, since init arms the 16 s fallback; case 4 covers it.) */
 static void setter_changes_only_bit1(void)
 {
     assert(muse_pmu_init(&s_bus, true) == ESP_OK);
@@ -135,11 +142,12 @@ static void setter_changes_only_bit1(void)
         assert(s_regs[PWROFF_EN] == (start & ~0x02));
         assert(muse_pmu_set_key_shutdown(true) == ESP_OK);
         assert(s_regs[PWROFF_EN] == (start | 0x02));
-        assert(s_writes[PWROFF_EN] == 2 && total_writes() == 2);
+        assert(s_writes[PWROFF_EN] == 2);
     }
 }
 
-/* A failed read writes nothing; a failed read or write is returned. */
+/* A failed REG22 read writes nothing to REG22; a failed read or write is
+ * returned. (REG10[2] is independent and still follows the hold.) */
 static void errors_are_returned(void)
 {
     assert(muse_pmu_init(&s_bus, true) == ESP_OK);
@@ -147,7 +155,7 @@ static void errors_are_returned(void)
     memset(s_writes, 0, sizeof(s_writes));
     s_fail_read = PWROFF_EN;
     assert(muse_pmu_set_key_shutdown(false) == ESP_ERR_TIMEOUT);
-    assert(total_writes() == 0 && s_regs[PWROFF_EN] == 0x07);
+    assert(s_writes[PWROFF_EN] == 0 && s_regs[PWROFF_EN] == 0x07);
     s_fail_read = -1;
     s_fail_write = PWROFF_EN;
     assert(muse_pmu_set_key_shutdown(false) == ESP_ERR_TIMEOUT);
@@ -166,6 +174,7 @@ static void errors_are_returned(void)
 static void sixteen_second_shutdown_follows_the_hold(void)
 {
     assert(muse_pmu_init(&s_bus, false) == ESP_OK);
+    memset(s_writes, 0, sizeof(s_writes));   /* init's own 16 s arming isn't the setter's */
     s_regs[PWROFF_EN] = 0x06;
     s_regs[COMMON_CFG] = 0x37;   /* 16 s on; bits 1:0 as if they read back set */
     assert(muse_pmu_set_key_shutdown(false) == ESP_OK);

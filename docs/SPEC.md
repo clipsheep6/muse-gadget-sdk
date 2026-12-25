@@ -115,7 +115,7 @@ PRD §4「不做/已移除/延后」清单全部不在本 SPEC 范围：摄像�
 | `init` | I2C + KEY3/BOOT + AXP2101 轨管理 | DSI PHY LDO（通道 3，2500mV）+ 各 I2C 总线 + 电源锁存保持 |
 | `display_start` | CO5300 QSPI 480×480，`muse_lcd_bands` 内部 DMA 带 | JD9855 MIPI DSI 360×360 圆屏，1 数据 lane，DPI 时序 |
 | `set_brightness` | CO5300 命令 0x51 | 背光 LEDC，GPIO26（10-bit PWM） |
-| `panel_sleep`/`display_pause` | SLPIN/SLPOUT；LVGL 停 + CST9220 触摸深睡 | 无（灭屏 = 背光 0，LVGL 继续跑） |
+| `panel_sleep`/`display_pause` | SLPIN/SLPOUT；LVGL 停 + CST9220 触摸深睡 | 无 `panel_sleep`；有 `display_pause`：灭屏进真实浅睡，DSI PHY 无浅睡保持 → 暂停拆整条显示链、恢复重建重画 |
 | `audio_init` | ES8311 扬声器 + ES7210 麦克风（BSP） | ES8311 + ES7210，I2S MCLK13/WS10/BCLK12/DIN11/DOUT9，功放使能 GPIO21 |
 | `mic_read` | `s3_216_afe_mic_read`（板侧 AEC 消回声单声道） | `s3_216_afe_mic_read`（共用） |
 | `echo_cancelled` | `s3_216_afe_echo_cancelled`（AEC 就绪置位） | `s3_216_afe_echo_cancelled`（共用） |
@@ -266,7 +266,7 @@ PRD §4「不做/已移除/延后」清单全部不在本 SPEC 范围：摄像�
 |---|---|---|
 | 回合态 | BOOT/IDLE/LISTENING/THINKING/SPEAKING/ERROR/OFF | 现有 `muse_mode_t` |
 | 显示电源态 | RENDER（连续 flush）/ HOLD（刷一帧自保持）/ OFF（SLPIN） | `muse_display_fsm.c` |
-| 睡眠深度 | awake / screen-sleep（触摸可醒）/ light-sleep+打盹（触摸死、Wi-Fi 断） | `muse_state_asleep` |
+| 睡眠深度 | awake / screen-sleep（触摸可醒）/ light-sleep+打盹（触摸死、Wi-Fi 断）/ deep-sleep（216 电池长静息，按键唤醒=重启；AIDOL 无空闲深睡） | `muse_state_asleep` + `muse_deepsleep.h` |
 | 回合归属 | `own_turn`（用户发起的回合保持本回合亮屏） | `muse_state_set_own_turn` |
 | quiet-turn | 灭屏交互中：显示 OFF + 音频活跃（第二期） | 新标志 |
 | 收听窗 | FR-18 窗开/关（第二期） | 新标志 |
@@ -277,7 +277,7 @@ PRD §4「不做/已移除/延后」清单全部不在本 SPEC 范围：摄像�
 「灭屏」≠「浅睡 idle」：灭屏交互是「显示关 + 音频活跃」，回合间隙才浅睡。深度三级与显示状态机的产品模型见 [design/interaction-modes.md](design/interaction-modes.md)。
 
 ### 5.2 三级交互深度 + 显示自动管理
-深度三级（L0 eyes-free / L1 头像静态 / L2 完整亮屏）是用户抽象；`muse_display_fsm.c` 用一个状态机管显示电源态 × 交互态：
+深度三级（L0 eyes-free / L1 头像静态 / L2 完整亮屏）是用户抽象；`muse_display_fsm.c` 用一个状态机管显示电源态 × 交互态。**一期只交付 L2**：默认深度取值恒为完整界面（`muse_settings_product_default_depth()` 返回完整界面），「唤醒时显示」设置行隐藏，L0/L1 随二期灭屏旅程回归（eyes-free 以程序化动态眼睛锚点重做）。
 - **升级显式**：触摸可响应的屏幕，或模式 B 亮屏待机单击主键 → L2（RENDER）。浅睡按键先唤醒。
 - **降级自动**：无操作超时逐级降（L2 空闲 → L1 HOLD 静态头像 → L0 OFF + 浅睡）。自动灭屏超时在设置可调（FR-13）；数值待标定。
 - **AMOLED 防烧屏（216）**：默认亮度 70%（`FSM_BRIGHT_DEFAULT`）；静态画面像素周期微移（`SHIFT_PX`/`SHIFT_PERIOD_S`）；闲置自动降亮（`DIM_LEAD_S`）；超时灭屏。AIDOL LCD 无烧屏风险。
@@ -358,7 +358,7 @@ PRD §4「不做/已移除/延后」清单全部不在本 SPEC 范围：摄像�
 | 组 | 项 | 实现 / NVS |
 |---|---|---|
 | 声音与语音 | 回复音量、语音回复模式（自动/标准语音/实时通话）、音色（列**当前服务商**目录，友好名+语言区域；切服务商目录外音色重置；服务商 >1 家才显示服务商行）、**API key / 备用服务商行**（键控服务商）、提示音量、全部静音、勿扰；第三方 TTS 首次授权卡（按服务商记） | `muse_tts_policy.c`+`muse_tts_key.c`；`volume`/`earcon_vol`/`silent`/`dnd`；模式/服务商/音色/能力缓存在 NVS `muse_tts`；key/region 在 NVS `muse_tts_key`。命名：Mode B→标准语音/Standard voice，Mode A→实时通话/Realtime call；账号未开通时实时通话项禁用并说明 |
-| 显示 | 亮度、息屏时间、显示头像、同步账号头像（opt-in）、唤醒时显示（完整界面/熄屏）、护眼暖色滑条 | `bright`/`sleep_s`/`avatar_en`/`acct_avatar`/`default_depth`/`eye_care`；`muse_display_fsm.c` 消费 |
+| 显示 | 亮度、息屏时间、显示头像、同步账号头像（opt-in）、护眼暖色滑条；「唤醒时显示（完整界面/熄屏）」一行**一期隐藏**（默认深度恒为完整界面，见 §5.2） | `bright`/`sleep_s`/`avatar_en`/`acct_avatar`/`default_depth`/`eye_care`；`muse_display_fsm.c` 消费 |
 | 网络 | 连接状态/已存网络/IP（只读）、Wi-Fi 管理（扫描/加入）、忘记所有网络（二次确认） | 现有配网框架；重新配网/恢复出厂统一收进系统组（去重） |
 | 隐私 | 麦克风开关（开=拾音）、清除本地数据（二次确认） | `mic_off`；删除范围见下 |
 | 系统 | 语言（自动/English/中文）、时区、24 小时制、**电池与充电**（仅 216，子页：保护开关+上限四档，§7.4）、关于（型号/固件/ESP-IDF/MAC + SAFE 恢复提示）、重启、关机（有 `power_off` 钩子）、恢复出厂（唯一全清入口） | `ui_lang`/`chg_prot`/`chg_limit`；时区与 12/24 制在 `muse_clock.c` NVS；关机按 `power_off` 能力门、电池与充电按 `charge_enable` 能力门 |
