@@ -30,12 +30,17 @@ ASCII, Latin-1's letters, Latin Extended-A, the horned O and U, and the
 Vietnamese letters U+1EA0 to U+1EF9, about 10 KB of flash. A caption with
 accented letters in it is drawn wholly in it. The same script regenerates it.
 
-`muse_font_vi_12.c`, `_14.c`, `_20.c` and `_28.c` are Montserrat Medium's 134
-Vietnamese letters at the sizes LVGL builds Montserrat in, 4 bpp like LVGL's,
-built in only with `CONFIG_MUSE_UI_LANG_VI`. `muse_lang_montserrat()` makes
-each the fallback of LVGL's font of its size, for the menu and the pairing
-card. They come from the `Montserrat-Medium.ttf` LVGL generates its own from
-(`scripts/built_in_font/` in the lvgl component), with the same script.
+`muse_font_zh_16.c`, `_20.c` and `_28.c` are the fixed UI's Chinese, built in
+only with `CONFIG_MUSE_UI_LANG_ZH`: Noto Sans SC Medium at the three UI sizes
+(`muse_ui_scale.h`), 4 bpp, holding only the characters the zh tables in
+`muse_lang.c` use; the 28 px font holds just the settings group names' and
+page titles' characters. About 39 KB, 58 KB and 12 KB of flash. The 16 px
+subset ships only without `CONFIG_MUSE_CJK_FONT`, whose 16 px CJK font
+covers that size. `muse_lang_montserrat()` chains each Montserrat size
+through its subset (28 px also through the 20 px one) to the CJK font,
+so a character outside the subsets draws smaller rather than as a box.
+`tools/muse/gen_zh_ui_fonts.sh` regenerates them from the same pinned Noto
+Sans SC Medium as the CJK font.
 
 `type/muse_font_<role>_<S>.c` are the home, Settings and passcode screens'
 type at four panel sizes S (368, 412, 466 and 480 px), nine roles each, 4 bpp:
@@ -56,17 +61,6 @@ Montserrat is by Julieta Ulanovsky and the Montserrat Project Authors, under
 the SIL Open Font License, version 1.1. `LICENSE-montserrat.txt` is its license
 as the lvgl component ships it with that `Montserrat-Medium.ttf`.
 
-`muse_font_pt_12.c`, `_14.c`, `_16.c`, `_20.c` and `_28.c` are Montserrat
-Medium's 26 Portuguese letters (À-Ã, Ç, É, Ê, Í, Ó-Õ, Ú, Ü and their lower
-case) at the same sizes plus 16 px, which the touch settings pages use, built
-in only with `CONFIG_MUSE_UI_LANG_PT_BR`. They come from the same
-`Montserrat-Medium.ttf` with lv_font_conv 1.5.3:
-`lv_font_conv --font Montserrat-Medium.ttf --size <px> --bpp 4 --format lvgl
---lv-font-name muse_font_pt_<px> --no-compress -r
-0xC0-0xC3,0xC7,0xC9-0xCA,0xCD,0xD3-0xD5,0xDA,0xDC,0xE0-0xE3,0xE7,0xE9-0xEA,0xED,0xF3-0xF5,0xFA,0xFC`,
-with the include changed to `lvgl.h` as in the Vietnamese ones, and the
-same Montserrat notice above lv_font_conv's header.
-
 GNU Unifont is by Roman Czyborra, Paul Hardy and contributors
 (https://unifoundry.com/unifont/). Its compiled fonts are licensed under the
 SIL Open Font License, version 1.1 (https://openfontlicense.org), and under
@@ -77,9 +71,13 @@ the release's license terms in full.
 
 `muse_font_cjk_noto_16.c` is the anti-aliased alternative, built in instead
 with `CONFIG_MUSE_CJK_FONT_NOTO`: Noto Sans SC Medium at 16 px, 4 bpp, in the
-same cell, for CJK punctuation, kana, the 6763 hanzi of GB2312 and the
-fullwidth forms. It has no Hangul, so Korean shows as boxes with it.
-`tools/muse/gen_cjk_noto_font.sh` regenerates it from Noto Sans SC Medium
+same cell, for CJK punctuation, kana, the fullwidth forms and the 3500
+level-1 hanzi of the 《通用规范汉字表》 (2013) unioned with the fixed zh UI's
+characters. The level-1 list is vendored as `hanzi_level1_3500.txt` (source
+commit and SHA-256 pins in the script header); it covers about 99.5% of
+modern Chinese text, and rarer hanzi draw LVGL's placeholder box
+(`LV_USE_FONT_PLACEHOLDER`). It has no Hangul, so Korean shows as boxes with
+it. `tools/muse/gen_cjk_noto_font.sh` regenerates it from Noto Sans SC Medium
 2.004 at a fixed noto-cjk commit, and stops if the download's SHA-256 is not
 the one it names.
 

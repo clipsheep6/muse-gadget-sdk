@@ -1,8 +1,7 @@
 Montserrat (https://github.com/JulietaUla/Montserrat), as the lvgl component
 ships it for its built-in fonts: Montserrat-Medium.ttf, version 7.200, in
-scripts/generators/built_in_font. muse_font_vi_*.c, muse_font_pt_*.c,
-muse_font_ellipsis_*.c and the Montserrat Medium fonts in type/ here are
-subsets converted from it. The license below is lvgl v9.6.0's
+scripts/generators/built_in_font. muse_font_ellipsis_*.c and the Montserrat
+Medium fonts in type/ here are subsets converted from it. The license below is lvgl v9.6.0's
 font_license/Montserrat/OFL.txt, unchanged.
 
 Copyright 2011 The Montserrat Project Authors (https://github.com/JulietaUla/Montserrat)

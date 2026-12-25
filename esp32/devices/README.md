@@ -1531,10 +1531,9 @@ speaker reference that xiaozhi uses for echo cancelling. Power off is deep
 sleep, and BOOT wakes it.
 
 Its overlay turns on `CONFIG_MUSE_LATIN_FONT`, so captions show Vietnamese
-with its tones, a line of GNU Unifont's 8x16 at a time, and
-`CONFIG_MUSE_UI_LANG_VI`, so the state label and the firmware's own captions
-are in Vietnamese ("SẴN SÀNG", "Không kết nối được Muse"), as are the button
-menu and the pairing card. The serial console stays in English.
+with its tones, a line of GNU Unifont's 8x16 at a time. The screen's own text
+is English or Chinese only (`CONFIG_MUSE_UI_LANG_ZH` adds the runtime
+switch); the serial console stays in English.
 
 Coming from other firmware, erase the flash once before the first flash
 (`python -m esptool --chip esp32s3 -p PORT erase-flash`): Muse's NVS and

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The screen's translations (components/muse/muse_lang.c): each is looked up
-by English text that's still in the code, keeps its format conversions, and
-draws with letters its fonts have."""
+"""The screen's Chinese translations (components/muse/muse_lang.c): each is
+looked up by English text that's still in the code, keeps its format
+conversions, and draws with characters the fixed-UI subset fonts have. The
+only screen languages are English and Chinese (the runtime Language row)."""
 
 from __future__ import annotations
 
@@ -27,38 +28,41 @@ ROOT = Path(__file__).resolve().parents[1]
 MUSE = ROOT / "components" / "muse"
 ENTRY = re.compile(r'\{ "((?:[^"\\]|\\.)*)",\s*"((?:[^"\\]|\\.)*)" \}')
 CONVERSION = re.compile(r"%[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|j|z|t|L)?[diouxXcsfeEgGpn%]")
-# The VN board's caption band: one line of Unifont's 8 px wide letters across
-# its 284 px, which a caption of the firmware's own must fit to be read whole
-# where it doesn't roll by (muse_ui.c).
-VN_BAND_COLUMNS = 284 // 8
-GADGET_NAME = "MuseGadget-A1B2C3"
 
-
-# Each language's tables, and the Montserrat letter fonts its menu falls back on.
-LANGUAGES = {
-    "vi": ("#if CONFIG_MUSE_UI_LANG_VI\n", "#elif CONFIG_MUSE_UI_LANG_PT_BR\n", "muse_font_vi", (12, 14, 20, 28)),
-    "pt_br": ("#elif CONFIG_MUSE_UI_LANG_PT_BR\n", "#endif /* language tables */", "muse_font_pt", (12, 14, 16, 20, 28)),
+# The strings drawn at 28 px (the settings group names and page titles,
+# muse_settings_product.c); the 28 px subset holds only their characters.
+TITLE_KEYS = {
+    "Settings", "Sound & voice", "Display", "Network", "Privacy", "System",
+    "Wake", "Voice", "Voice mode", "TTS provider", "Timezone", "Timeout",
+    "On wake", "Keep local records", "Pending messages", "Language",
+    "About", "Battery & charging",
 }
 
 
-def tables(lang: str = "vi") -> dict[str, list[tuple[str, str]]]:
+def tables() -> dict[str, list[tuple[str, str]]]:
     source = (MUSE / "muse_lang.c").read_text(encoding="utf-8")
-    start, end, _, _ = LANGUAGES[lang]
-    source = source[source.index(start):source.index(end)]
+    start = source.index("#if CONFIG_MUSE_UI_LANG_ZH\n")
+    end = source.index("#endif /* zh tables */")
+    source = source[start:end]
     found = {}
     for name, body in re.findall(r"static const muse_lang_entry_t (\w+)\[\] = \{(.*?)\n\};", source, re.S):
         found[name] = [(en.replace('\\"', '"'), text.replace('\\"', '"')) for en, text in ENTRY.findall(body)]
     return found
 
 
-class LangTest(unittest.TestCase):
-    lang = "vi"
+def glyphs(name: str) -> set[int]:
+    font = (MUSE / "fonts" / name).read_text(encoding="utf-8")
+    return {int(cp, 16) for cp in re.findall(r"/\* U\+([0-9A-F]+) ", font)}
 
+
+class ZhLangTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tables = tables(self.lang)
+        self.tables = tables()
 
     def test_tables_have_entries(self) -> None:
+        self.assertEqual(set(self.tables), {"ZH_STATUS", "ZH_MESSAGES", "ZH_MENU"})
         for name, entries in self.tables.items():
+            self.assertTrue(entries, f"{name} is empty")
             english = [en for en, _ in entries]
             self.assertEqual(len(english), len(set(english)), f"{name} repeats an entry")
 
@@ -78,39 +82,51 @@ class LangTest(unittest.TestCase):
             for en, text in entries:
                 self.assertEqual(CONVERSION.findall(text), CONVERSION.findall(en), f"{name}: {en!r}")
 
-    def test_captions_fit_the_vn_band(self) -> None:
-        values = {"%s": GADGET_NAME, "%d": "100", "%.1f": "12.3", "%%": "%"}
-        for en, text in self.tables["MESSAGES"]:
-            shown = CONVERSION.sub(lambda m: values[m.group(0)], text)
-            self.assertLessEqual(len(shown), VN_BAND_COLUMNS, f"{en!r}: {shown!r}")
-
-    def test_every_letter_is_in_the_fonts(self) -> None:
-        def glyphs(name: str) -> set[int]:
-            font = (MUSE / "fonts" / name).read_text(encoding="utf-8")
-            return {int(cp, 16) for cp in re.findall(r"/\* U\+([0-9A-F]+) ", font)}
-
-        latin = glyphs("muse_font_latin_16.c")
+    def test_every_character_is_in_the_subsets(self) -> None:
+        # The 20 px subset holds the whole fixed UI; the 16 px one matches it
+        # (the CJK font stands in when built). The 28 px one holds the
+        # titles' characters; anything else falls back on the 20 px subset.
+        zh20 = glyphs("muse_font_zh_20.c")
+        zh16 = glyphs("muse_font_zh_16.c")
+        zh28 = glyphs("muse_font_zh_28.c")
+        self.assertEqual(zh16, zh20)
         for name, entries in self.tables.items():
             for en, text in entries:
-                missing = sorted({c for c in text if ord(c) not in latin})
+                missing = sorted({c for c in text if ord(c) > 0x7F and ord(c) not in zh20})
                 self.assertEqual(missing, [], f"{name}: {text!r}")
-        # The menu is in Montserrat too: ASCII built in, the rest from the
-        # language's letters at each size.
-        _, _, font, sizes = LANGUAGES[self.lang]
-        for px in sizes:
-            has = glyphs(f"{font}_{px}.c")
-            for en, text in self.tables["MENU"]:
-                missing = sorted({c for c in text if ord(c) > 0x7E and ord(c) not in has})
-                self.assertEqual(missing, [], f"{px} px: {text!r}")
+                if en in TITLE_KEYS:
+                    missing = sorted({c for c in text if ord(c) > 0x7F and ord(c) not in zh28})
+                    self.assertEqual(missing, [], f"28 px title {en!r}: {text!r}")
 
+    def test_cjk_noto_font_covers_the_ui_and_the_level1_list(self) -> None:
+        # The 16 px CJK fallback holds the 3500 level-1 hanzi plus the fixed
+        # UI's characters, so no fixed UI string can show a placeholder box.
+        cjk = glyphs("muse_font_cjk_noto_16.c")
+        zh20 = glyphs("muse_font_zh_20.c")
+        self.assertTrue(zh20 <= cjk, f"UI chars missing from CJK font: {sorted(zh20 - cjk)}")
+        listed = {ord(line.strip()) for line in
+                  (MUSE / "fonts" / "hanzi_level1_3500.txt").read_text(encoding="utf-8").splitlines()
+                  if line.strip()}
+        self.assertEqual(len(listed), 3500)
+        self.assertTrue(listed <= cjk, f"level-1 chars missing from CJK font: {sorted(listed - cjk)}")
 
-class PortugueseLangTest(LangTest):
-    lang = "pt_br"
+    def test_power_off_feedback_is_localized(self) -> None:
+        # d92 item 3: a power-off that can't complete says so on screen in the
+        # screen's language (muse_input.c's owned captions), not only in the log.
+        messages = dict(self.tables["ZH_MESSAGES"])
+        for en in ("Couldn't power off", "Unplug first"):
+            self.assertIn(en, messages, f"no Chinese for the power-off message {en!r}")
+            zh = messages[en]
+            self.assertTrue(zh and zh != en, f"{en!r} has no real translation")
+            self.assertTrue(any(ord(c) > 0x7F for c in zh), f"{en!r} translation is not Chinese")
 
-    def test_status_names_have_no_accents(self) -> None:
-        # The state label is unscii 8, which has ASCII only.
-        for en, text in self.tables["STATUS"]:
-            self.assertTrue(text.isascii(), en)
+    def test_no_vi_pt_tables_remain(self) -> None:
+        source = (MUSE / "muse_lang.c").read_text(encoding="utf-8")
+        self.assertNotIn("CONFIG_MUSE_UI_LANG_VI", source)
+        self.assertNotIn("CONFIG_MUSE_UI_LANG_PT_BR", source)
+        kconfig = (MUSE / "Kconfig").read_text(encoding="utf-8")
+        self.assertNotIn("MUSE_UI_LANG_VI", kconfig)
+        self.assertNotIn("MUSE_UI_LANG_PT_BR", kconfig)
 
 
 if __name__ == "__main__":
