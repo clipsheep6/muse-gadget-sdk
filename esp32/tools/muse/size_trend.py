@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 butter
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -30,8 +30,8 @@ after a successful build and ignores any error here; it never fails a build.
 
 History: JSONL, one record per build, default
 <esp32>/build-muse-size-trend/history.jsonl (gitignored by build-*/).
-MUSE_SIZE_TREND_HISTORY overrides the path (point it at device-backlog for a
-shared history). MUSE_SIZE_TREND_BOARDS overrides the dual-board table's
+MUSE_SIZE_TREND_HISTORY overrides the path (point it at a shared directory
+for a cross-checkout history). MUSE_SIZE_TREND_BOARDS overrides the dual-board table's
 profiles (comma-separated build-directory names; default the two product
 boards: build-muse-waveshare-s3-216, build-muse-aidol-p4).
 

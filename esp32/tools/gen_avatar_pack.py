@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 butter
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ State files (native black masters):
   working-waiting-black.mp4     -> MUSE_CLIP_WAITING  (loops)
 
 Usage:
-  gen_avatar_pack.py --input-dir /home/butter/muse/device-backlog/muse-animation/ --output ../avatar/potato_pack.dat \
+  gen_avatar_pack.py --input-dir path/to/animation-mp4s/ --output ../avatar/potato_pack.dat \
       [--edge 192] [--fps 12] [--crf 23] [--source muse-potato-builtin-v1]
 
 Requires ffmpeg with libx264. Scratch stays beside the output (or --workdir),

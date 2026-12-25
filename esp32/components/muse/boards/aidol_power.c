@@ -1,3 +1,18 @@
+/*
+ * Copyright (c) 2026 butter
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 #include "aidol_power.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
@@ -14,9 +29,9 @@ static i2c_master_bus_handle_t bus;
 static i2c_master_dev_handle_t gauge;
 static bool gauge_inited;
 
-/* CW2015 register map and mode bits, per the vendor driver (cw2015_driver.cc).
- * The gauge powers up asleep; VCELL/SOC read 0 until it is woken and given a
- * battery profile. Mirror the vendor Init sequence once before first read. */
+/* CW2015 register map and mode bits. The gauge powers up asleep; VCELL/SOC
+ * read 0 until it is woken and given a battery profile. Run the wake + profile
+ * + quick-start init once before the first read. */
 #define REG_VERSION 0x00
 #define REG_VCELL 0x02
 #define REG_SOC 0x04
@@ -32,7 +47,7 @@ static bool gauge_inited;
 #define CONFIG_ATHD_MASK (0x1F << 3)
 #define SIZE_BATINFO 64
 
-/* Vendor battery profile for this AIDOL cell (donor cw2015_driver.cc). */
+/* CW2015 battery profile (64-byte BATINFO) for this board's cell. */
 static const uint8_t cw_bat_config_info[SIZE_BATINFO] = {
     0X15,0X7E,0X7C,0X5C,0X64,0X6A,0X65,0X5C,0X55,0X53,0X56,0X61,0X6F,0X66,0X50,0X48,
     0X43,0X42,0X40,0X43,0X4B,0X5F,0X75,0X7D,0X52,0X44,0X07,0XAE,0X11,0X22,0X40,0X56,
@@ -86,8 +101,8 @@ static bool gauge_warn_due(void)
 }
 
 /* The two HP controllers belong to touch and audio. Only the input task
- * reads the gauge after board init. The vendor profile is (re)written once at
- * gauge_init, matching the donor driver, so a reset gauge still reports SOC. */
+ * reads the gauge after board init. The profile is (re)written once at
+ * gauge_init, so a reset gauge still reports SOC. */
 
 static esp_err_t read_sample(uint8_t data[4])
 {

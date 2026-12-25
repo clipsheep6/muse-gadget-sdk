@@ -373,7 +373,7 @@ menu "Muse"
             bool "WeatherXM WG1200 (ESP32-S3, 480x480 touch LCD, BMP390 + SX1262 LoRa)"
             depends on IDF_TARGET_ESP32S3
         config MUSE_BOARD_AIDOL_P4
-            bool "AIDOL ESP32-P4 + C6 (360x360 round MIPI-DSI)"
+            bool "PDTECH AIDOL badge (ESP32-P4 + C6, 360x360 round MIPI-DSI AMOLED)"
             depends on IDF_TARGET_ESP32P4
         config MUSE_BOARD_WAVESHARE_P4_LCD35
             bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (ESP32-P4 + C6)"

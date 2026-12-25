@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@
 
 /*
  * The one type scale and palette every Muse surface shares
- * (wiki/sources/ui-holistic-design-review-2026-12-22.md): 16 px for captions,
+ * (docs/design/ui.md): 16 px for captions,
  * status and auxiliary text, 20 px for body, buttons, values and replies,
  * 28 px for titles and key numbers. Montserrat only; Chinese falls back on
  * the same-size Noto Sans SC subsets through muse_lang_montserrat().

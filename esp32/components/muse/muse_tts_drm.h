@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@
  * Windows-filetime ticks of the request clock rounded down to 300 s. The
  * SHA-256 here is NOT the standard digest: edge-tts 7.4.2 hardens the first
  * block with a custom initial state, schedule and three constant adjustments
- * (see muse_tts_drm.c). Ported from edge_tts/drm.py; the host spike
- * (device-backlog/ESP32-S3-216/tts-spike) verified it against the live service.
+ * (see muse_tts_drm.c). Ported from edge_tts/drm.py; a host spike verified
+ * it against the live service.
  */
 #pragma once
 

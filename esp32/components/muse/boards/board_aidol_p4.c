@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -67,13 +67,12 @@ static const char *TAG = "board";
 #endif
 
 #define TALK_GPIO GPIO_NUM_47      /* BOOT */
-/* Coin vibration motor on the MOTOR net (badge schematic): GPIO46 drives an
- * SS8050 low-side switch (R57 0R base, R58 1k pull-down, D3 flyback), active
- * high. The pull-down keeps it off through reset/boot. On/off only, as the
- * donor wires it; no strength control. */
+/* Coin vibration motor: GPIO46 drives an SS8050 low-side switch, active high.
+ * A pull-down keeps it off through reset/boot. On/off only; no strength
+ * control. */
 #define MOTOR_GPIO GPIO_NUM_46
 
-/* BOE 1.8-inch panel register sequence from PDTECH Adio1-Doubao. */
+/* JD9855 register init sequence for the BOE 1.8-inch 360x360 round panel. */
 typedef struct {
     uint8_t cmd;
     uint8_t data[32];

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-/* Edge TTS streaming provider. See muse_tts_edge.h and the host-verified
- * protocol notes in wiki/sources/p1-t1-edge-tts-spike.md.
+/* Edge TTS streaming provider. See muse_tts_edge.h and docs/design/tts.md
+ * (protocol host-verified against the live service).
  *
  * Concurrency: the session task calls start/read/state/cancel (non-blocking);
  * a persistent fetch task owns one WSS request at a time; the websocket client's

@@ -9,7 +9,8 @@ this file only adds fork rules.
 
 - `main` tracks `origin/main` (upstream). Never commit product work to `main`.
 - `muse-product` is the product branch, rebased onto upstream `main` at each
-  sync. Current base: `dfff3ea5`. Local only — do not push to upstream.
+  sync. Current base: `dfff3ea5`. Push only to the fork remote; `origin`
+  (upstream) is never pushable.
 - Small topical commits, one concern each, so a rebase can drop or reorder
   them individually. Prefix product commit subjects with `muse:` to tell them
   from upstream commits (`esp32:`, `linux:`, ...).
@@ -67,8 +68,8 @@ this file only adds fork rules.
   Task stacks that never touch flash go to PSRAM (`MUSE_STACKS_IN_PSRAM`);
   size them for the worst path (the voice reply path needed 12 KiB, not 6).
 - After a footprint-affecting change, rebuild `s3-216` and check the app bin
-  against the 4 MB OTA slot; update `wiki/sources/size-baseline.md` in the
-  Muse workspace when the baseline moves. Also run the internal-DIRAM budget
+  against the 4 MB OTA slot; record the new baseline in
+  `docs/design/memory-budget.md` when it moves. Also run the internal-DIRAM budget
   gate `tools/check_memory_budget.py BUILD_DIR` (`board.sh build` runs
   it after every successful S3 build): used DIRAM >60% warns, >75% fails the
   build. `--warn-pct/--fail-pct/--strict` or `MUSE_DIRAM_WARN_PCT` /
@@ -108,7 +109,7 @@ this file only adds fork rules.
 
 Adopted from upstream's maintainer review guide (#869, withdrawn upstream but
 the practice stands). Applies to code review and to batch acceptance
-(`wiki/dev-workflow.md`):
+(`docs/DEV_WORKFLOW.md`):
 
 - **Evidence or it is not a finding.** Every finding cites `file:line` at the
   reviewed head, with input/state → code path → wrong result. No evidence, no
@@ -130,8 +131,9 @@ the practice stands). Applies to code review and to batch acceptance
 
 ## Build environment
 
-- ESP-IDF **v6.0.3** only: `. /home/butter/muse/env.sh` (workspace-local
-  toolchain, `IDF_TOOLS_PATH=/home/butter/muse/.espressif`).
+- ESP-IDF **v6.0.3** only: source the workspace-local activation script
+  (`env.sh` at the workspace root; it sets `IDF_TOOLS_PATH` to the
+  workspace toolchain). See `docs/ENV_SETUP.md`.
 - 216 board: `cd esp32 && tools/muse/board.sh build s3-216`
   (target `esp32s3`, `CONFIG_MUSE_BOARD_WAVESHARE_S3_216`, build dir
   `build-muse-waveshare-s3-216/`). `board.sh` cleans `managed_components/`
@@ -154,7 +156,7 @@ the practice stands). Applies to code review and to batch acceptance
   A token-bearing image is a secret: never copy it into share/archive dirs.
   The firmware logs no token characters (`tests/test_token_logs.py` pins this;
   the unmasked serial monitor relies on it).
-- Build only in agent sessions; flashing is a human-supervised step.
+- Flashing is a human-supervised step.
 
 ## Debug & hardware discipline
 
@@ -172,4 +174,4 @@ the practice stands). Applies to code review and to batch acceptance
   (size + md5) before any write; build must succeed before flash; never flash
   without explicit user approval. `write_flash` verifies each block; prefer
   chunked reads with baud fallback for flaky CH340 backups.
-- No `sudo`; no writes to `/tmp` (policy-blocked) — use workspace paths.
+- No `sudo`; keep scratch files inside the workspace.

@@ -352,7 +352,7 @@ if [ "$cmd" = build ]; then
     if [ $rc -eq 0 ] && [ "$target" = esp32s3 ]; then
         python3 tools/check_memory_budget.py "$B" || rc=1
     fi
-    # SRAM + PSRAM budget gate (wiki/flash-ram-budget.md): from the map itself,
+    # SRAM + PSRAM budget gate (docs/design/memory-budget.md): from the map itself,
     # internal SRAM (IRAM + DRAM statics) >60% warns / >75% fails, PSRAM
     # (.ext_ram statics + page-aligned XIP copies) >70% warns / >85% fails.
     # Per-board PSRAM totals from the build sdkconfig (216 8 MB / AIDOL 32 MB).

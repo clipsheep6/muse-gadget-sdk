@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 /*
  * Feedback contract engine (muse_feedback.h): the contract table of
- * wiki/feedback-contract.md as code. Engine logic is shared; actuators are
+ * docs/design/feedback-contract.md as code. Engine logic is shared; actuators are
  * the board's (muse_board_t.buzz for the motor, the display hooks for the
  * flash-frame, muse_audio_write for earcons on the voice task). CHGLED is
  * not a contract channel (its fit is unconfirmed, feedback-contract.md).

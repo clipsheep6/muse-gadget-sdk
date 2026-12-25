@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,11 +16,11 @@
 
 /*
  * ES7210 TDM hardware reference and direct full-duplex echo cancellation.
- * Routing and I2S TDM config follow the xiaozhi BoxAudioCodec donor
- * (sources/xiaozhi-borrowable-designs.md §1/§2): one I2S port, TX standard
- * stereo to the ES8311, RX TDM four slots from the ES7210; slot 0 = MIC1 main
- * mic, slot 1 = MIC3 echo reference. Gain values and the slot order are
- * calibration placeholders (待标定, SPEC §11.3) — bench-confirm on the device.
+ * Routing and I2S TDM config follow the public 78/xiaozhi-esp32 BoxAudioCodec
+ * (MIT; see esp32/devices/licenses/xiaozhi-esp32.txt): one I2S port, TX
+ * standard stereo to the ES8311, RX TDM four slots from the ES7210; slot 0 =
+ * MIC1 main mic, slot 1 = MIC3 echo reference. Gain values and the slot order
+ * are calibration placeholders — bench-confirm on the device.
  */
 
 #include "s3_216_afe.h"

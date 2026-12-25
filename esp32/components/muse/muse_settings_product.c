@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 
-/* Product settings, redesigned (wiki/sources/settings-ui-design-review-
- * 2026-12-22.md): pure-black screen, graphite cards, mint accent, one
+/* Product settings, redesigned (docs/design/ui.md): pure-black screen, graphite cards, mint accent, one
  * 16/20/28 type scale (muse_ui_scale.h), a colored line icon per group,
  * whole-row targets with a trailing value and chevron, a compact Close/Back
  * nav, per-layer scroll memory and a scroll-position indicator (arc on a

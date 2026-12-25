@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 /*
  * Feedback contract engine (P1-T5): product states/events mapped to feedback
- * channels per wiki/feedback-contract.md — two tiers (active turn vs ambient
+ * channels per docs/design/feedback-contract.md — two tiers (active turn vs ambient
  * notification), earcons, vibration, a brief low-brightness flash-frame and
  * text. Silent suppresses all audio (replies go to text); DND mutes ambient
  * notification sound only, never an active PTT turn. Capability fallback

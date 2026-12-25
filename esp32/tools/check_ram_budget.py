@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 butter
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@
 Complements check_memory_budget.py (internal DIRAM via esp_idf_size) and
 check_flash_size.py (app slot). Parses muse-gadget.map itself -- no ESP-IDF
 python needed -- and gates two budgets the 216 DMA crisis
-(wiki/memory-dma-budget.md) showed can kill a boot:
+(docs/design/memory-budget.md) showed can kill a boot:
 
   Internal SRAM: IRAM (.iram0.vectors/.text/.data/.bss) + DRAM
   (.dram0.data/.bss/.noinit, .dram1.* on the P4) against the usable internal

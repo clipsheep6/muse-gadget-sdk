@@ -1,13 +1,11 @@
 # AIDOL power / avatar / provisioning follow-ups (record only, not implemented)
 
 Status: **document-only**. These are future hardware / backend / conditional
-items surfaced by the upstream closed-PR review
-(`wiki/sources/upstream-closed-prs-power-avatar-2026-12-23.md`) and the LVGL
-cross-task lock audit (`wiki/sources/lvgl-cross-task-lock-audit-2026-12-23.md`).
-None is implemented in firmware here; this note records the route and the
-preconditions so a later change starts from the right facts. The SoftAP portal
-(§4) is the one item whose hardening **is** merged; only its enablement macro
-stays off by decision.
+items surfaced by a review of upstream closed PRs and an LVGL cross-task lock
+audit. None is implemented in firmware here; this note records the route and
+the preconditions so a later change starts from the right facts. The SoftAP
+portal (§4) is the one item whose hardening **is** merged; only its enablement
+macro stays off by decision.
 
 ## 1. AIDOL "charging" display needs a CHRG GPIO (hardware rev)
 
@@ -25,10 +23,10 @@ on AIDOL (no USB awareness).
 
 ## 2. Backend should serve device-friendly avatar copies (#552) — N/A for this product
 
-**N/A (decision 2026-12-23): we do not plan to build our own Muse backend.** We
-use the official cloud backend, which already serves the device-friendly copies
-below, and our firmware already selects them. No action. The note is kept only
-as the contract to honor *if* we ever self-host avatars/images.
+**N/A: this fork uses the official cloud backend**, which already serves the
+device-friendly copies below, and our firmware already selects them. No action.
+The note is kept only as the contract to honor *if* avatars/images are ever
+self-hosted.
 
 Upstream rejected adding a JPEG parser to firmware (#552) and fixed avatar
 sync server-side instead: the identity response lists multi-size **WebP +
@@ -36,7 +34,7 @@ baseline JPEG** renditions and the device picks the smallest one that covers
 its avatar size (#566, already the route this fork uses —
 `main/avatar_identity.h`, `main/avatar_sync.c`).
 
-When our own cloud backend serves avatars/images, do the same: emit
+A self-hosted backend serving avatars/images should do the same: emit
 device-friendly copies (baseline JPEG / WebP, multiple sizes) and let the device
 **select, not transcode**. Keep the on-device decode surface small (WebP stills
 + tinyh264 motion). Avoid progressive JPEG: without scaled decode it holds
@@ -61,18 +59,17 @@ bottleneck, but it is not added now:
 Precondition to implement: a measured avatar CPU bottleneck on a release image,
 and a cache design that clears the build memory gates.
 
-## 4. SoftAP Wi-Fi portal — hardened, enablement macro stays off (decision 2026-12-23)
+## 4. SoftAP Wi-Fi portal — hardened, enablement macro stays off (decision)
 
 Decision: **finish the hardening, keep the macro off.** Done as stated:
 
-- Hardening merged on `muse-product` (`94952643`, lane d95 / `p1-softap`,
-  test-only). All six #886 review bugs were verified **already-correct** in this
-  fork (it rides the merged upstream #886); no production source changed. Added
-  host regression coverage for the three that lacked a direct assertion:
-  bounded HTTP recv (4 s deadline + 500 ms per-recv + `PORTAL_REQUEST_MAX`),
-  hotspot-close restores the runtime Wi-Fi power-save policy, and display-sleep
-  mid-join does not cancel a successful join. `test_wifi_portal` 11/11 +
-  `test_muse_wifi_keeper` 13/13.
+- Hardening merged (test-only). All six #886 review bugs were verified
+  **already-correct** in this fork (it rides the merged upstream #886); no
+  production source changed. Added host regression coverage for the three that
+  lacked a direct assertion: bounded HTTP recv (4 s deadline + 500 ms per-recv +
+  `PORTAL_REQUEST_MAX`), hotspot-close restores the runtime Wi-Fi power-save
+  policy, and display-sleep mid-join does not cancel a successful join.
+  `test_wifi_portal` 11/11 + `test_muse_wifi_keeper` 13/13.
 - `CONFIG_MUSE_WIFI_PORTAL` stays **default n** and Kconfig-gated to
   `MUSE_BOARD_WAVESHARE_S3_18`; it is **not set in the s3-216 or aidol-p4 board
   configs**, so the portal is not compiled into either product image. Current
@@ -82,16 +79,16 @@ Why off for now: BLE GATT is the primary provisioning path (SPEC §8.7 D1) and i
 being verified end-to-end (216 phone re-pair pending). SoftAP is a fallback, not
 a requirement of the primary path. Enabling it is deferred until BLE pairing is
 confirmed reliable; revisit sooner if BLE shows real problems (notably AIDOL,
-whose donor firmware had BLE/portal provisioning trouble) or to cover phones
+whose stock firmware has known BLE/portal provisioning issues) or to cover phones
 without BLE.
 
-What enabling would take (separate evaluation, upstream open #909 / wiki action
-#8): relax the Kconfig board dependency, measure the two-board memory delta, and
-verify provisioning on hardware. When active the portal is on-demand and
-transient: a ~8–9 KB session in PSRAM (scan table + networks + request buffer)
-plus Wi-Fi AP-mode / DHCP internal buffers, only during the ≤3-minute setup
-window; zero idle cost. It does not solve captive-portal auth — the D2
-reachability probe (`muse_recovery.c`) stays required.
+What enabling would take (separate evaluation; upstream open PR #909): relax
+the Kconfig board dependency, measure the two-board memory delta, and verify
+provisioning on hardware. When active the portal is on-demand and transient: a
+~8–9 KB session in PSRAM (scan table + networks + request buffer) plus Wi-Fi
+AP-mode / DHCP internal buffers, only during the ≤3-minute setup window; zero
+idle cost. It does not solve captive-portal auth — the D2 reachability probe
+(`muse_recovery.c`) stays required.
 
 Fallback UX (manual, from Settings → Wi-Fi → "Set up with phone"): device pauses
 its link and scans → shows QR + temporary WPA2 SSID/password → phone joins the

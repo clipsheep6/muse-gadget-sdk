@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright (c) 2026 butter
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@
  *
  * Needs an accurate clock (SNTP, via noise_device_key_time) and network reach
  * to speech.platform.bing.com. On failure the session falls back to captions.
- * Protocol reference: wiki/sources/p1-t1-edge-tts-spike.md (host-verified).
+ * Protocol reference: docs/design/tts.md (host-verified against the service).
  */
 #pragma once
 

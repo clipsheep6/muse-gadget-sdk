@@ -195,7 +195,7 @@ static bool dma_fits(void)
     return false;
 }
 
-/* Boot DMA early warning (wiki/memory-dma-budget.md §6): the static budget
+/* Boot DMA early warning (docs/design/memory-budget.md): the static budget
  * gate (tools/check_memory_budget.py) cannot see runtime DMA use. TLS
  * TX needs a 16 KiB internal DMA reserve (NOISE_TX_DMA_RESERVE_BYTES,
  * noise_tunnel_internal.h — private to main, mirrored here); a largest free

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 butter
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@
 
 Checks used internal DIRAM (IRAM .text/.vectors + DRAM .data/.bss) in a
 build's muse-gadget.map against the chip's internal SRAM budget, through
-esp_idf_size. The 216 DMA crisis (wiki/memory-dma-budget.md) showed static
+esp_idf_size. The 216 DMA crisis (docs/design/memory-budget.md) showed static
 usage creeping up while runtime DMA exhaustion crashed the device: this gate
 catches the static creep at build time. It cannot see runtime DMA allocation
 (I2S/LCD/Wi-Fi/BLE allocate from the heap) — pair it with the board's boot DMA
@@ -26,8 +26,8 @@ probe (board_waveshare_s3_216.c dma_probe).
     tools/check_memory_budget.py BUILD_DIR [--archives] [--strict]
 
 BUILD_DIR is a build directory holding muse-gadget.map (or a .map path
-directly). Needs ESP-IDF's python (esp_idf_size): `. /home/butter/muse/env.sh`
-first, or run it through tools/muse/board.sh build, which hooks it after a
+directly). Needs ESP-IDF's python (esp_idf_size): source the workspace's
+ESP-IDF activation script first, or run it through tools/muse/board.sh build, which hooks it after a
 successful S3 build.
 
 Thresholds: used DIRAM > 60% WARN, > 75% FAIL. Override with --warn-pct /

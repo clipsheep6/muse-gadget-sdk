@@ -33,7 +33,7 @@
 
 esp_err_t muse_audio_init(int volume, int mic_gain_db);
 
-/* Boot DMA early warning at an audio milestone (wiki/memory-dma-budget.md):
+/* Boot DMA early warning at an audio milestone (docs/design/memory-budget.md):
  * logs the internal DMA heap and whether the codecs' open budget fits, and
  * warns once when the largest free block is under the 16 KiB TLS TX reserve.
  * Returns false when under it — never aborts; the dma_fits guards still
