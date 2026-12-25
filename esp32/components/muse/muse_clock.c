@@ -21,7 +21,11 @@
 
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
 #include "freertos/FreeRTOS.h"
+#include "muse_board.h"
+#include "muse_wifi.h"
 #include "nvs.h"
 
 static const char *TAG = "muse_clock";
@@ -29,14 +33,48 @@ static const char *TAG = "muse_clock";
 #define NVS_NS MUSE_CLOCK_NS   /* muse_owner_keys.h */
 #define SYNCED_MAGIC 0x434C4B53u   /* "CLKS" */
 
+/* Product wall clock (P1-T11, SPEC §7.2): NTP once Wi-Fi is up, the board's
+ * RTC (muse_board_t rtc_read/rtc_write) across power cycles. Anything before
+ * 2024 was never set (app.c's WALL_CLOCK_SET_AFTER). */
+#define VALID_AFTER 1704067200LL
+#define NTP_SERVER "pool.ntp.org"
+
 /* Survives a software restart, as the system time does. */
 static RTC_NOINIT_ATTR uint32_t s_synced;
-static int16_t s_offset;
-static uint8_t s_flags;
-static int16_t s_saved_offset;   /* what NVS holds */
-static uint8_t s_saved_flags;
+/* Fresh / unset defaults (SPEC §7.2): a 24-hour clock at UTC+8. A stored
+ * choice (load) or the phone (muse_clock_set) overrides them. */
+#define CLOCK_DEFAULT_OFFSET_MIN 480
+#define CLOCK_DEFAULT_FLAGS 1u   /* bit 0: 24-hour (mg_clock_flag_24_hour) */
+static int16_t s_offset = CLOCK_DEFAULT_OFFSET_MIN;
+static uint8_t s_flags = CLOCK_DEFAULT_FLAGS;
+/* Sentinels, not the defaults: an explicit choice equal to a default must
+ * still persist on a fresh device (else a reboot would re-apply the default
+ * over the owner's pick). load() replaces them when NVS holds a record. */
+static int16_t s_saved_offset = INT16_MIN;   /* what NVS holds */
+static uint8_t s_saved_flags = 0xFF;
 static bool s_loaded;
+static bool s_ntp_started;
+static bool s_ntp_err_logged;
+static sntp_sync_status_t s_last_sync;   /* SNTP_SYNC_STATUS_RESET at boot */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* The board's RTC keeps the last set time across power cycles (216 PCF85063;
+ * NULL hooks: software clock only). Rare calls: a set, an NTP sync edge. */
+static void rtc_hold(void)
+{
+    if (!muse_board || !muse_board->rtc_write) {
+        return;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (tv.tv_sec < VALID_AFTER) {
+        return;
+    }
+    esp_err_t err = muse_board->rtc_write((int64_t)tv.tv_sec * 1000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "RTC write failed (%s): time held in software only", esp_err_to_name(err));
+    }
+}
 
 static void load(void)
 {
@@ -56,17 +94,35 @@ static void load(void)
         }
         nvs_close(h);
     }
+    /* Power-on with an RTC: restore its time before anything shows a clock.
+     * A software restart needs none (s_synced and the system time survive). */
+    if (s_synced != SYNCED_MAGIC && muse_board && muse_board->rtc_read) {
+        int64_t ms;
+        if (muse_board->rtc_read(&ms) == ESP_OK && ms / 1000 >= VALID_AFTER) {
+            struct timeval tv = { .tv_sec = (time_t)(ms / 1000), .tv_usec = (suseconds_t)((ms % 1000) * 1000) };
+            settimeofday(&tv, NULL);
+            portENTER_CRITICAL(&s_mux);
+            s_synced = SYNCED_MAGIC;
+            portEXIT_CRITICAL(&s_mux);
+            ESP_LOGI(TAG, "time restored from the board RTC");
+        }
+    }
 }
 
 void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool has_flags, uint8_t flags, bool store)
 {
     load();
-    struct timeval tv = { .tv_sec = (time_t)(unix_ms / 1000), .tv_usec = (suseconds_t)((unix_ms % 1000) * 1000) };
-    if (tv.tv_usec < 0) {
-        tv.tv_sec -= 1;
-        tv.tv_usec += 1000000;
+    /* INT64_MIN: a preferences-only update (the settings Time group before the
+     * clock is synced) — keep the time and the unset state, apply offset/flags. */
+    bool has_time = unix_ms != INT64_MIN;
+    if (has_time) {
+        struct timeval tv = { .tv_sec = (time_t)(unix_ms / 1000), .tv_usec = (suseconds_t)((unix_ms % 1000) * 1000) };
+        if (tv.tv_usec < 0) {
+            tv.tv_sec -= 1;
+            tv.tv_usec += 1000000;
+        }
+        settimeofday(&tv, NULL);
     }
-    settimeofday(&tv, NULL);
     portENTER_CRITICAL(&s_mux);
     if (has_offset) {
         s_offset = offset_min;
@@ -75,7 +131,9 @@ void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool h
         s_flags = flags;
     }
     bool first = s_synced != SYNCED_MAGIC;
-    s_synced = SYNCED_MAGIC;
+    if (has_time) {
+        s_synced = SYNCED_MAGIC;
+    }
     int16_t off = s_offset;
     uint8_t fl = s_flags;
     portEXIT_CRITICAL(&s_mux);
@@ -94,16 +152,20 @@ void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool h
     }
     ESP_LOGI(TAG, "set from the phone%s: UTC offset %+d min, %s clock%s", first ? " (first since power-on)" : "",
              off, fl & 1 ? "24-hour" : "12-hour", store ? "" : " (not stored: no token proof)");
+    if (has_time) {
+        rtc_hold();
+    }
 }
 
 void muse_clock_forget_owner(void)
 {
     load();
     portENTER_CRITICAL(&s_mux);
-    s_offset = 0;
-    s_flags = 0;
-    s_saved_offset = 0;   /* what NVS holds once its records are erased: the next owner's are stored, any value */
-    s_saved_flags = 0;
+    s_offset = CLOCK_DEFAULT_OFFSET_MIN;
+    s_flags = CLOCK_DEFAULT_FLAGS;
+    /* Sentinels: the next owner's choice is stored, any value (NVS is erased). */
+    s_saved_offset = INT16_MIN;
+    s_saved_flags = 0xFF;
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -135,4 +197,49 @@ bool muse_clock_24h(void)
 {
     load();
     return s_flags & 1;
+}
+
+void muse_clock_poll(void)
+{
+    load();
+    /* One SNTP client for the whole chip: device-key auth starts it at boot
+     * (its own server, its own callback); daily wake follows it the same way.
+     * Only start one if nothing has, and only with Wi-Fi up — offline this
+     * does nothing and the RTC/phone time (or the unset state) stands. */
+    if (!s_ntp_started) {
+        if (esp_sntp_enabled()) {
+            s_ntp_started = true;
+        } else if (muse_wifi_connected()) {
+            const esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(NTP_SERVER);
+            if (esp_netif_sntp_init(&cfg) == ESP_OK) {
+                s_ntp_started = true;
+                ESP_LOGI(TAG, "NTP started (%s)", NTP_SERVER);
+            } else if (!s_ntp_err_logged) {
+                s_ntp_err_logged = true;
+                ESP_LOGW(TAG, "NTP client couldn't start: retrying quietly");
+            }
+        }
+    }
+    if (!s_ntp_started) {
+        return;
+    }
+    /* lwIP sets the system time itself; a COMPLETED edge is a fresh answer
+     * (the status stays COMPLETED between the hourly polls). Mark the clock
+     * valid and hold the answer in the RTC. */
+    sntp_sync_status_t st = sntp_get_sync_status();
+    bool edge = st == SNTP_SYNC_STATUS_COMPLETED && s_last_sync != SNTP_SYNC_STATUS_COMPLETED;
+    s_last_sync = st;
+    if (!edge) {
+        return;
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (tv.tv_sec < VALID_AFTER) {
+        return;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_synced = SYNCED_MAGIC;
+    portEXIT_CRITICAL(&s_mux);
+    rtc_hold();
+    ESP_LOGI(TAG, "NTP synced");
 }
