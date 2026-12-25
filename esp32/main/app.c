@@ -16,6 +16,7 @@
 
 #include "muse_restart.h"
 #include "muse_bootguard.h"
+#include "muse_recovery.h"   /* FR-11 setup-failure prompts (P1-T12) */
 #include "app.h"
 #include "stack_monitor.h"
 
@@ -1563,6 +1564,12 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
     // never drops a reconnect.
     uint32_t link = ble_server_link();
     bool wifi_only = strcmp(stage, "wifi") == 0;
+#if CONFIG_MUSE_RECOVERY
+    // FR-11 (P1-T12): the classified user prompt + retry path. The session
+    // machinery below is unchanged; a portal-suspect network gets the
+    // recovery module's internet probe on the voice task.
+    muse_recovery_provision_fail(stage, status, reason);
+#endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     // Setting a set-up gadget up again (its re-provisioning journal is open):
     // the old setup comes back, and the device stays set up and connected as
@@ -7795,7 +7802,8 @@ void app_run(void) {
         ui_set_ble("companion");
 #endif
 #if CONFIG_MUSE_ENABLED && CONFIG_SPIRAM && !CONFIG_MUSE_BOARD_CROWPANEL_ADVANCE_43 && \
-    !CONFIG_MUSE_BOARD_WAVESHARE_S3_175 && !CONFIG_MUSE_BOARD_WAVESHARE_S3_175C
+    !CONFIG_MUSE_BOARD_WAVESHARE_S3_175 && !CONFIG_MUSE_BOARD_WAVESHARE_S3_175C && \
+    !CONFIG_MUSE_BOARD_WAVESHARE_S3_216
         // Muse may turn on its BLE companion later. The controller needs a
         // 30 KB internal block that TLS and the VM session leave fragmented,
         // so bring the stack up now; it stays silent until advertising is on.
@@ -7803,7 +7811,12 @@ void app_run(void) {
         // reserved its internal I2S DMA buffers. So do the 1.75 and 1.75C:
         // the idle stack leaves no 8 KB block for the muse_vm task and chat
         // never connects (#351). On WG1200, keep ~49 KB of internal DMA RAM
-        // free unless Phone Setup is explicitly enabled.
+        // free unless Phone Setup is explicitly enabled. The 2.16 joins them
+        // (BLE provisioning-only, route A): a paired boot skips the controller
+        // entirely, leaving its ~41 KB internal DMA for audio/avatar/TLS; Phone
+        // Setup (BOOT double-click or Settings) starts it lazily via
+        // app_ble_companion_set(), and a re-setup/factory reset reboots into
+        // setup where BLE inits fresh at boot (never mem_release-then-reinit).
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         if (muse_settings_ble_on()) {
             start_ble_setup_server_if_needed();

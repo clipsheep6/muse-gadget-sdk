@@ -55,6 +55,37 @@
 #include "session_image.h"
 #include "mg_face.h"
 #include "muse_clock.h"
+#if CONFIG_MUSE_TTS_POLICY
+#include "muse_tts_policy.h"
+#endif
+#if CONFIG_MUSE_KEY_ROLES
+#include "muse_key_roles.h"
+#endif
+#if CONFIG_MUSE_FEEDBACK
+#include "muse_feedback.h"
+#endif
+#if CONFIG_MUSE_FEEDBACK && CONFIG_MUSE_KEY_ROLES
+#include "muse_press_gate.h"
+#endif
+#if CONFIG_MUSE_DISPLAY_FSM
+#include "muse_display_fsm.h"
+#endif
+#if CONFIG_MUSE_REPLAY
+#include "muse_replay.h"
+#endif
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+#include "muse_settings_product.h"
+#endif
+#if CONFIG_MUSE_LOCAL_TEST
+#include "muse_local_test.h"
+#endif
+#if CONFIG_MUSE_OFFLINE_QUEUE
+#include "muse_offline.h"
+#endif
+#if CONFIG_MUSE_RECOVERY
+#include "muse_recovery.h"
+#include "ota.h"   /* ota_verify_recorded_elsewhere(): the rollback boot check */
+#endif
 #include "token_fp.h"
 #if CONFIG_MUSE_WASM_APPS
 #include "muse_apps.h"
@@ -923,7 +954,75 @@ static void boot_task(void *arg) {
         MUSE_TASK_END();
     }
     load_creds();
+#if CONFIG_MUSE_TTS_POLICY
+    // The TTS policy registers its provider before the session starts (inside
+    // muse_app_run). Here rather than in muse_app_run(), so builds without it
+    // keep muse_app.c as it was.
+    muse_tts_policy_init();
+#endif
+#if CONFIG_MUSE_KEY_ROLES
+    // The product key classifier registers its edge filter before the input
+    // task starts (inside muse_app_run). Here rather than in muse_app_run(),
+    // the TTS precedent, so builds without it keep muse_app.c as it was.
+    // This board has three readable keys (KEY3/BOOT/PWR), not one.
+    muse_key_roles_init(false);
+#endif
+#if CONFIG_MUSE_FEEDBACK
+    // The feedback engine's defaults and flash-frame actuator, before the
+    // session starts. Here rather than in muse_app_run(), the TTS precedent,
+    // so builds without it keep muse_app.c as it was.
+    muse_feedback_init();
+#endif
+#if CONFIG_MUSE_FEEDBACK && CONFIG_MUSE_KEY_ROLES
+    // The start-earcon gate (P1-T6): the voice loop plays the start earcon to
+    // completion before the mic opens and records the G5 timepoints. Here
+    // before muse_app_run(), the feedback precedent.
+    muse_press_gate_init();
+#endif
+#if CONFIG_MUSE_DISPLAY_FSM
+    // The display FSM presets the factory brightness default (before
+    // muse_settings_init inside muse_app_run), wires the key-roles L2 and
+    // feedback flash seams, and starts its task. Here rather than in
+    // muse_app_run(), the TTS precedent, so builds without it keep muse_app.c
+    // as it was.
+    muse_display_fsm_init();
+#endif
+#if CONFIG_MUSE_REPLAY
+    // The replay cache's PSRAM ring and key seams, after the feedback engine
+    // (its Silent gate). Here rather than in muse_app_run(), the TTS precedent,
+    // so builds without it keep muse_app.c as it was.
+    muse_replay_init();
+#endif
+#if CONFIG_MUSE_LOCAL_TEST
+    // The offline audio / UX harness (P1-T15/T16): local TTS provider option
+    // and bench state, before the session starts. Here rather than in
+    // muse_app_run(), the TTS precedent, so builds without it keep muse_app.c
+    // as it was. Console dispatch is in glue_console_command.
+    muse_local_test_init();
+#endif
+#if CONFIG_MUSE_OFFLINE_QUEUE
+    // The offline queue's flash mount and boot recovery (P1-T12): restored
+    // notes become descriptors here, before the voice task can send them.
+    // Here rather than in muse_app_run(), the TTS precedent.
+    muse_offline_init();
+#endif
+#if CONFIG_MUSE_RECOVERY
+    // Error recovery prompts (P1-T12, FR-09/10/11). The boot check reads the
+    // update record: a recorded image that isn't the running one means the
+    // last update rolled back, and the user hears so. Here rather than in
+    // muse_app_run(), the TTS precedent.
+    muse_recovery_init();
+    muse_recovery_update_boot_check(ota_verify_recorded_elsewhere());
+#endif
     muse_app_run(muse_board_get());
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    // Product settings (P1-T10): restore persisted Silent/DND/earcon volume
+    // into the feedback engine and compose the key-roles overlay seam (bar
+    // or settings). After muse_app_run: muse_settings_init and the control
+    // UI's attach have run. Here rather than in muse_app_run(), the TTS
+    // precedent, so builds without it keep muse_app.c as it was.
+    muse_settings_product_init();
+#endif
 #if CONFIG_CAPABILITIES_REGISTRY
     // The battery as a device for apps, now the board is up. Here rather than
     // in muse_app_run(), so builds without apps keep muse_app.c as it was.
@@ -1078,6 +1177,12 @@ void muse_glue_storage_ready(void) {
  * session images, the avatar face and the clock (these reach Muse), then
  * glue_link_console's. */
 static bool glue_console_command(const char *line) {
+#if CONFIG_MUSE_LOCAL_TEST
+    // The offline audio / UX harness commands (aec_*, ux_*): P1-T15/T16.
+    if (muse_local_test_console(line)) {
+        return true;
+    }
+#endif
 #if CONFIG_MUSE_GADGET_BLE_SESSION
     // One link.heartbeat on the device session; the answer is on mg.session.
     if (!strcmp(line, "session.ping")) {

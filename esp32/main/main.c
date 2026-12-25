@@ -69,10 +69,13 @@ static void sticky_power_hold(void) {
 // whose caps leave out MALLOC_CAP_DEFAULT so malloc() never takes from it. A
 // constructor runs before main_task, while ESP-IDF still counts a new heap in
 // heap_caps_get_minimum_free_size() (v6.0.3 counts later ones as empty).
-__attribute__((constructor)) static void reserve_dma_pool(void) {
-    if (!esp_psram_is_initialized()) {
-        return;
-    }
+// On P4 rev<v3 the 384 KiB L2MEM DMA heap is not registered until main_task
+// enables the startup heaps, so the reserve is deferred to app_main there:
+// heap_caps_get_minimum_free_size() counts it later (acceptable; P4 has ample
+// internal RAM).
+static bool s_dma_reserve_pending;
+
+static bool reserve_dma_pool_run(void) {
     static const uint32_t caps[] = {
         0, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL, MALLOC_CAP_8BIT | MALLOC_CAP_32BIT,
     };
@@ -92,9 +95,22 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
         }
         if (!p) {
             ESP_EARLY_LOGE("link.main", "DMA reserve: %u bytes not reserved", (unsigned)left);
-            abort();
+            return false;
         }
         left -= n;
+    }
+    return true;
+}
+
+__attribute__((constructor)) static void reserve_dma_pool(void) {
+    const uint32_t src = MALLOC_CAP_DEFAULT | MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    if (!esp_psram_is_initialized() ||
+        heap_caps_get_largest_free_block(src) < (size_t)CONFIG_HOMEHUB_DMA_RESERVE_KB * 1024) {
+        s_dma_reserve_pending = true;
+        return;
+    }
+    if (!reserve_dma_pool_run()) {
+        abort();
     }
 }
 #endif
@@ -102,6 +118,14 @@ __attribute__((constructor)) static void reserve_dma_pool(void) {
 void app_main(void) {
 #if CONFIG_HOMEHUB_LED_BACKEND_STICKY_SSD1677 || CONFIG_MUSE_BOARD_RETERMINAL_STICKY
     sticky_power_hold();
+#endif
+#if CONFIG_HOMEHUB_DMA_RESERVE_KB > 0
+    if (s_dma_reserve_pending) {
+        s_dma_reserve_pending = false;
+        if (!reserve_dma_pool_run()) {
+            abort();
+        }
+    }
 #endif
 #if CONFIG_MUSE_POWER_TEST
     /* Opt-in standalone BSP diagnostic: no support-log persistence, normal
