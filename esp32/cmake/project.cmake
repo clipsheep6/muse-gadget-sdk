@@ -45,6 +45,19 @@ if(MOSAICO_UTILS)
     )
 endif()
 
+# IDF components the firmware never links (build-config pruning audit
+# 2026-12-23): the default build compiles every discovered component, and
+# these contribute 0 bytes to the map. Managed components (esp-dsp, esp-dl,
+# freetype) cannot be excluded here: IDF v6.0.3's component manager adds them
+# after this filter, and esp-sr's CMakeLists links esp-dsp's library target
+# directly. ESP-Mosaico adds Espressif components the audit did not cover, so
+# its builds keep the full set.
+if(NOT MOSAICO_UTILS)
+    set(EXCLUDE_COMPONENTS
+        unity cmock esp_hid esp_https_ota esp_local_ctrl protocomm
+        esp_https_server protobuf-c)
+endif()
+
 # The firmware version (cmake/version.cmake): version.txt's release number,
 # plus +g<commit>[.dirty] unless this is the tagged release. It sets
 # PROJECT_VER, which ESP-IDF then uses instead of reading version.txt itself,

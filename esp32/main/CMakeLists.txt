@@ -39,6 +39,7 @@ set(GADGET_SRCS
     "bug_report.c"
     "ota.c"
     "image_fetch.c"
+    "https_redirect.c"
     "session_image.c"
     "sound_play.c"
     "mg_face.c"

@@ -99,6 +99,43 @@ menu "Muse"
             don't give anyone an image built with it (clearing the avatar,
             unpairing or a factory reset doesn't remove it). Empty embeds none.
 
+    config MUSE_AVATAR_BUILTIN_MOTION
+        bool "Built-in animated character (potato clip pack)"
+        depends on MUSE_AVATAR_ANIMATIONS
+        default n
+        help
+            Plays the official potato character's clip pack
+            (avatar/potato_pack.dat, from tools/gen_avatar_pack.py) as the
+            built-in avatar, and as the fallback while My Muse has no
+            personal still or clip pack to show. A personal still or pack
+            always replaces it. The pack is validated in full (every length
+            and CRC) before decoding, like an installed one, and plays
+            through the same clip worker, memory budget and strip ownership.
+
+    config MUSE_AVATAR_FILE_MOTION
+        bool "Load the default animation from the files partition"
+        depends on MUSE_AVATAR_BUILTIN_MOTION
+        default y if IDF_TARGET_ESP32P4 || MUSE_BOARD_WAVESHARE_S3_216
+        help
+            Provision /files/potato_pack.dat separately. A small still stays
+            embedded for first boot, unavailable storage and reset recovery.
+            Needs the files partition provisioned (LittleFS formatted and the
+            pack written) first: with factory data still there the mount
+            fails and the animation falls back to the still. The 216 release
+            profile enables this (its files partition is provisioned); the
+            AIDOL profile keeps it off until its files partition is provisioned.
+
+    config MUSE_AVATAR_AUTO_PERSONAL
+        bool "Follow the account avatar until a source is chosen"
+        depends on MUSE_AVATAR_SYNC
+        default n
+        help
+            With no stored Avatar source choice, selects My Muse at boot so
+            the account's still downloads and replaces the built-in avatar
+            automatically. An explicit Built-in or My Muse choice (Settings
+            or avatar.source=) is kept. The built-in avatar shows while
+            nothing personal is available.
+
     # Always present in sdkconfig.json, including when the bool is disabled.
     # The component manager resolves manifests before all managed Kconfigs.
     config MUSE_AVATAR_DEPS
@@ -335,6 +372,9 @@ menu "Muse"
         config MUSE_BOARD_WXM_WG1200
             bool "WeatherXM WG1200 (ESP32-S3, 480x480 touch LCD, BMP390 + SX1262 LoRa)"
             depends on IDF_TARGET_ESP32S3
+        config MUSE_BOARD_AIDOL_P4
+            bool "AIDOL ESP32-P4 + C6 (360x360 round MIPI-DSI)"
+            depends on IDF_TARGET_ESP32P4
         config MUSE_BOARD_WAVESHARE_P4_LCD35
             bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (ESP32-P4 + C6)"
             depends on IDF_TARGET_ESP32P4
@@ -476,6 +516,7 @@ menu "Muse"
         default "vn_s3_183" if MUSE_BOARD_VN_S3_183
         default "ai_passport" if MUSE_BOARD_AI_PASSPORT
         default "wxm_wg1200" if MUSE_BOARD_WXM_WG1200
+        default "aidol_p4" if MUSE_BOARD_AIDOL_P4
         default "waveshare_p4_lcd35" if MUSE_BOARD_WAVESHARE_P4_LCD35
         default "waveshare_p4_lcd43" if MUSE_BOARD_WAVESHARE_P4_LCD43
         default "m5stack_tab5" if MUSE_BOARD_M5STACK_TAB5
@@ -516,7 +557,7 @@ menu "Muse"
     # (the Watcher's USB-C goes to a CH342) or the chip has none.
     config MUSE_CONSOLE_UART
         bool
-        default y if MUSE_BOARD_SENSECAP_WATCHER || MUSE_BOARD_CROWPANEL_ADVANCE_43 || MUSE_BOARD_WAVESHARE_S3_LCD7 || MUSE_BOARD_WAVESHARE_S3_LCD128 || MUSE_BOARD_RETERMINAL_STICKY || MUSE_BOARD_WXM_WG1200 || MUSE_BOARD_WAVESHARE_P4_LCD35 || MUSE_BOARD_WAVESHARE_P4_LCD43 || !SOC_USB_SERIAL_JTAG_SUPPORTED
+        default y if MUSE_BOARD_AIDOL_P4 || MUSE_BOARD_SENSECAP_WATCHER || MUSE_BOARD_CROWPANEL_ADVANCE_43 || MUSE_BOARD_WAVESHARE_S3_LCD7 || MUSE_BOARD_WAVESHARE_S3_LCD128 || MUSE_BOARD_RETERMINAL_STICKY || MUSE_BOARD_WXM_WG1200 || MUSE_BOARD_WAVESHARE_P4_LCD35 || MUSE_BOARD_WAVESHARE_P4_LCD43 || !SOC_USB_SERIAL_JTAG_SUPPORTED
 
     # A board overlay can raise this for a quiet speaker (the CoreS3 sets
     # 100; the BLE gadget profiles 50). Used only until a volume is saved: a
@@ -646,10 +687,12 @@ menu "Muse"
         default n
         help
             Anti-aliased Noto Sans SC Medium at 16 px in place of Unifont's
-            1-bit bitmaps, in the same 16 px cell. Covers the 6763 hanzi of
-            GB2312 rather than every CJK Unified Ideograph, and no Hangul:
-            rarer characters and Korean show as boxes. Takes about 910 KB of
-            flash, against about 1.2 MB. E-paper boards draw Unifont only.
+            1-bit bitmaps, in the same 16 px cell. Covers the 3500 level-1
+            hanzi of the 《通用规范汉字表》 (2013) plus the fixed zh UI's
+            characters (about 99.5% of modern Chinese text), CJK punctuation,
+            kana and the fullwidth forms; no Hangul. Rarer hanzi and Korean
+            show as boxes. Takes about 500 KB of flash, against about 1.2 MB.
+            E-paper boards draw Unifont only.
 
     config MUSE_CJK_FONT_NOTO_TC
         bool "Draw CJK captions with Noto Sans TC (Traditional Chinese) instead of Unifont"
@@ -721,32 +764,21 @@ menu "Muse"
             Montserrat 28, or Montserrat 48 where a board's overlay turns
             LV_FONT_MONTSERRAT_48 on (about 94 KB).
 
-    choice MUSE_UI_LANGUAGE
-        prompt "Language of the screen's own text"
+    config MUSE_UI_LANG_ZH
+        bool "Chinese screen text (runtime English/Chinese switch)"
         depends on MUSE_ENABLED && !MUSE_UI_FREEINK
-        default MUSE_UI_LANG_EN
+        default n
         help
-            The state label ("READY") and the captions the firmware shows
-            itself ("CAN'T REACH MUSE"). Muse's replies are in whatever
-            language you speak to it, and the serial console stays in
-            English for the tools that read it. The button menu and the
-            pairing card are translated; the touch boards' settings pages
-            are in Brazilian Portuguese only.
-
-        config MUSE_UI_LANG_EN
-            bool "English"
-
-        config MUSE_UI_LANG_VI
-            bool "Vietnamese"
-            select MUSE_LATIN_FONT
-
-        config MUSE_UI_LANG_PT_BR
-            bool "Brazilian Portuguese"
-            select MUSE_LATIN_FONT
-            help
-                Also translates the touch boards' settings pages and the
-                latest-reply page.
-    endchoice
+            The screen's own text in English or Chinese, switched at runtime
+            by the Language row in System settings (Auto / English / 中文;
+            Auto follows the account/phone locale, English until one
+            arrives). Adds the zh tables to muse_lang.c and the 16/20/28 px
+            Noto Sans SC subsets of the fixed UI strings (settings, captions,
+            menu, pairing card), a few tens of KB of flash. Arbitrary Chinese
+            reply text still needs MUSE_CJK_FONT's 16 px CJK font; without
+            it, characters outside the fixed-UI subsets show as boxes.
+            Muse's replies and TTS stay in whatever language you speak; the
+            serial console stays English for the tools that read it.
 
     choice MUSE_JC3248W535_MIC
         prompt "JC3248W535: added microphone"
@@ -906,6 +938,225 @@ menu "Muse"
             them. Needs PSRAM. Without it, voice notes go over Home Link's own
             session to its paired VM and replies are shown as text.
 
+    config MUSE_TTS_POLICY
+        bool "TTS provider policy + voice settings"
+        depends on MUSE_VOICE_SESSION
+        default n
+        help
+            The Mode B provider policy/registry (muse_tts_policy.c), the
+            Settings voice-mode/provider/voice rows with the first-use
+            notice, and the startup wiring (FR-01/FR-13). Each TTS provider
+            (MUSE_TTS_EDGE, ...) selects it; it can also stay on with Edge
+            off, for a build with a different provider.
+
+    config MUSE_TTS_EDGE
+        bool "Edge TTS streaming voice replies (Mode B)"
+        depends on MUSE_VOICE_SESSION && SPIRAM
+        select MUSE_TTS_POLICY
+        default n
+        help
+            Speaks Muse's text replies with the free Edge TTS read-aloud
+            service: a streaming MP3 provider (muse_tts_edge.c) behind the
+            TTS policy (muse_tts_policy.c) — first-use notice gate, manual
+            mode/provider/voice preferences (FR-13), capability-probe cache.
+            Replies are split into sentences, first sentence first. Needs an
+            accurate clock (SNTP) and network reach to the service; on failure
+            the reply shows as captions. The DRM v2 clock token and protocol
+            are host-verified (wiki/sources/p1-t1-edge-tts-spike.md); device
+            behavior is not yet validated. Mode A realtime voice is phase 2.
+
+    # Always defined, so idf_component.yml can key esp_websocket_client on it
+    # in every build (a bool whose dependencies are unmet isn't written).
+    config MUSE_TTS_EDGE_DEPS
+        string
+        default "y" if MUSE_TTS_EDGE
+        default "n"
+
+    config MUSE_TTS_AZURE
+        bool "Azure AI Speech TTS (keyed, Mode B)"
+        depends on MUSE_VOICE_SESSION && SPIRAM
+        select MUSE_TTS_POLICY
+        default n
+        help
+            A second TTS provider behind the policy: the official Azure AI
+            Speech REST endpoint, keyed by an API key + region kept in NVS
+            (muse_tts_key.c; set from Phone setup or the USB console with
+            tts.key=azure:<key> and tts.region=azure:<region>). Same Neural
+            voice ids as Edge; streaming 24 kHz mono MP3 over HTTPS. Holds
+            its own 128 KB PSRAM ring + fetch task while enabled. Off by
+            default; endpoint/format names follow Azure's public docs but
+            are not yet verified against the live service (no key).
+
+    config MUSE_KEY_ROLES
+        bool "Product key roles + semantic dispatch"
+        depends on MUSE_ENABLED
+        default n
+        help
+            The product key contract (muse_key_roles.c, SPEC §5.4): the main
+            key is push-to-talk with a double-click window (replay during
+            playback, re-provision when unprovisioned); 216 BOOT short press
+            sleeps/wakes, double click toggles provisioning, 1.5 s hold opens
+            settings; 216 PWR only exits talk (hardware long-press off stays
+            in the PMU); a single-key board multiplexes by state. The
+            screen-off BOOT volume window (B1) is phase-2 wiring kept as a
+            seam. Window/hold thresholds are calibration placeholders
+            (待标定). Replay/L2/earcon seams degrade to the L0 baseline until
+            P1-T5/T7/T8 register them.
+
+    config MUSE_FEEDBACK
+        bool "Feedback contract engine"
+        depends on MUSE_ENABLED
+        default n
+        help
+            The product feedback contract (muse_feedback.c): two-tier earcons
+            (active turn vs ambient notification), Silent/DND layering, the
+            capability fallback ladder (vibration -> brief low-brightness
+            flash-frame -> text), the unread marker and the start-earcon
+            pre-roll seam. Earcon frequencies/durations and flash/vibration
+            numbers are calibration placeholders (待标定). Board actuators
+            come from muse_board_t hooks; the engine logic is shared.
+
+    config MUSE_DISPLAY_FSM
+        bool "Display state machine + AMOLED burn-in protection"
+        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
+        default n
+        help
+            The product display state machine (muse_display_fsm.c, SPEC
+            §5.1/§5.2): one state machine over the display power state
+            (RENDER/HOLD/OFF) times interaction depth (L2/L1/L0). Upgrades
+            explicit (a user action), downgrades automatic (an idle timeout
+            ladder layered on the upstream sleep path). Talk/listening never
+            forces the screen on. AMOLED burn-in protection (board-gated on
+            muse_board_t.oled): factory brightness 70% (SPEC §6.2), static-UI
+            pixel shift, idle auto-dim, timeout screen-off. An LCD board has
+            no burn-in and no frame self-hold, so the L1/dim/shift ladder is
+            skipped there. Wires the key-roles idle-single L2 seam (P1-T4) and
+            the feedback flash-frame seam (P1-T5) when those are built. The
+            thresholds, dim levels and shift amplitude/period are calibration
+            placeholders (待标定). The screen-off journey is phase 2 (P2-T6).
+
+    config MUSE_REPLAY
+        bool "Local reply replay cache + subtitle persistence"
+        depends on MUSE_ENABLED && MUSE_VOICE_SESSION && MUSE_KEY_ROLES && MUSE_FEEDBACK
+        default n
+        help
+            The product replay cache (muse_replay.c, SPEC §4.6, PRD FR-03): a
+            single-slot PSRAM PCM ring tapped at the reply playback loop's PCM
+            exit; a double click replays the last reply locally (zero cloud, no
+            re-synthesis), a new reply overwrites it. The first click during
+            playback pauses and keeps the cache; the double window then decides
+            replay vs cancel. A reply that outran the ring prompts "Can't replay
+            in full" (never an old entry); no cache prompts "Can't replay" with
+            no cloud request; Silent makes no sound and only shows the text. The
+            reply's subtitle persists in NVS for replay display (the audio cache
+            is RAM-only, empty after reboot). Ring capacity (30 s) and the text
+            cap are calibration placeholders (待标定, §9.4).
+
+    config MUSE_CONTROL_UI
+        bool "Pull-down control bar + boundary adjustment"
+        depends on MUSE_ENABLED && MUSE_DISPLAY_FSM && !MUSE_UI_FREEINK
+        default n
+        help
+            The product control UI (muse_control_ui.c, SPEC §5.4/§6.1/§6.2,
+            FR-15/FR-16): a pull-down control bar (brightness / reply-volume
+            sliders, mute / DND quick switches, Settings entry), edge-swipe
+            reply volume during playback only, boundary clamping (volume 0
+            mutes; non-zero clamped to [min audible, max clean]; brightness
+            readable floor..100) with boundary earcons, and delayed NVS (one
+            write after the adjustment stops, flushed before HOLD/sleep).
+            Owns the vertical volume drag while attached (the baseline
+            full-screen drag stands down); wires the key-roles control-overlay
+            seam when key roles are built. Runs on the LVGL task, no new task.
+            Edge band, steps, clamps and the debounce delay are calibration
+            placeholders (待标定).
+
+    config MUSE_SETTINGS_PRODUCT
+        bool "Product settings: five groups (FR-13)"
+        depends on MUSE_ENABLED && MUSE_CONTROL_UI
+        default n
+        help
+            The product settings overlay (muse_settings_product.c, SPEC §6.3,
+            PRD FR-13; the 2026-12-22 IA review): Sound & voice (Sound + Voice
+            merged) / Display / Network / Privacy / System (Time folded in),
+            opened from the control bar's Settings entry. Wake is hidden unless
+            the board has the hardware; Notifications stays hidden until phase
+            2. New keys persist in the settings namespace
+            (muse_settings_product_u8 seam); voice mode/provider/voice go
+            through the TTS policy (manual choice overrides Auto). Silent /
+            DND / earcon volume restore into the feedback engine at boot. Eye
+            comfort (Display) is a 0-100 warm-tint slider. Read-only device
+            info lives in System > About; the single full-wipe entry is
+            System > Factory reset. Capability-gated items hide without the
+            hardware. The two delete scopes (clear local data vs factory
+            reset = unbind) are separate functions with two-tap confirms.
+            Short main-key press exits to standby (the composed key-roles
+            overlay seam). Consumer seams pending: mic-off capture gate,
+            default depth / avatar gate, retention cleanup + offline pending
+            list (P1-T12), manual NTP sync. Values 待标定.
+
+    config MUSE_STATUS_BAR
+        bool "Status bar: battery icon + wall clock"
+        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
+        default n
+        help
+            The product status display (muse_status_bar.c, SPEC §7.1/§7.2/
+            §7.3, FR-14): a battery icon and the wall clock on the face's
+            existing top status row. Battery from muse_board_t.read_power:
+            percent + charging / charge-done, a failed read shows unknown
+            (never 0% or a stale charge state). Time from muse_clock.c:
+            NTP once Wi-Fi is up (the chip's one SNTP client), the board RTC
+            holds it across power cycles where muse_board_t has rtc hooks
+            (216 PCF85063; AIDOL software clock, P1-T14), phone-set timezone
+            and 12/24-hour style; no valid time shows "--:--", never a
+            default date. One 1 s LVGL timer, no new task; it also drives
+            muse_clock_poll(). Tick period and icon thresholds are
+            calibration placeholders (待标定).
+
+    config MUSE_STANDBY_CLOCK
+        bool "Standby clock (phase 2)"
+        depends on MUSE_STATUS_BAR
+        default n
+        help
+            Phase-2 FR-14 (SPEC §7.3): a static clock on the dark screen
+            (216 AMOLED HOLD self-refresh; pixel shift, time limit and low
+            brightness, values 待标定). Reserved gate for P1-T11: off, and
+            nothing renders it yet — the status bar timer's dark-screen
+            branch is where it lands.
+
+    config MUSE_216_AEC_FRONTEND
+        bool "ES7210 hardware echo-reference AEC front-end (L1)"
+        depends on (MUSE_BOARD_WAVESHARE_S3_216 || MUSE_BOARD_AIDOL_P4) && MUSE_ENABLED && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+        select MUSE_STATIC_BUFFERS_IN_PSRAM
+        default n
+        help
+            The 216 board-side AEC front-end (P1-T15, SPEC §3.2/§4.3/§4.4):
+            ES7210 TDM four-slot routing with MIC3 as the playback echo
+            reference (slot 0 = MIC1 main mic, slot 1 = MIC3 echo ref) and a
+            lean direct esp-sr AEC (1 mic + 1 ref, MR) whose echo-cancelled mono
+            is returned through muse_board_t.mic_read. audio_init returns the
+            speaker only (mic codec NULL); mic_init/mic_power stay NULL
+            (muse_board.h contract). echo_cancelled reports true once the AFE
+            is up, so the shared voice loop opens full duplex / barge-in.
+            VOIP_HIGH_PERF (~69 KB internal) does not fit the S3; this uses
+            the lean FD path with PSRAM buffers. Slot order, echo-ref gain
+            (AIDOL 27 dB start) and main-mic idle/conversing gains are
+            calibration placeholders (待标定, §11.3): bring-up on the device.
+
+    config MUSE_LOCAL_TEST
+        bool "Offline audio / UX test harness (no network)"
+        depends on MUSE_ENABLED && MUSE_VOICE_SESSION
+        default n
+        help
+            The local audio test harness (P1-T15/T16 implementation part):
+            serial-console commands that run without Wi-Fi, provisioning or
+            the cloud. aec_play / aec_rec / aec_cal measure the echo path and
+            the L2 reference delay; ux_mock injects a mock cloud reply through
+            the real reply chain (text -> TTS -> display); ux_tts_local feeds
+            a stored MP3 as the TTS source (bypass Edge TTS); ux_state dumps
+            the display/key/feedback state. A mock-reply seam in the chat
+            session and bench audio requests in the voice loop are compiled
+            only with this option; the production path is unchanged.
+
     config MUSE_DICTATION_FIELD
         bool "Dictation into a text field"
         depends on MUSE_VOICE_SESSION
@@ -963,6 +1214,73 @@ menu "Muse"
         help
             A second of a note takes about 31 KB, so the longest, 15
             seconds, takes 469 KB.
+
+    config MUSE_OFFLINE_QUEUE
+        bool "Offline voice-note queue with flash persistence"
+        depends on MUSE_VOICE_SESSION && MUSE_RESEND_NOTES && MUSE_FEEDBACK
+        default n
+        help
+            The product offline queue (muse_offline.c, SPEC §8.5, PRD
+            FR-12): every kept voice note also gets a LittleFS copy on the
+            "files" partition, so a restart loses nothing. Notes restored
+            after a restart are descriptors only, loaded one at a time to
+            send (one 15 s note of PSRAM working set). Atomic commit
+            (.tmp + fsync + rename), boot recovery of half-written and
+            damaged files, an explicit ownership-transfer point (a revoked
+            note never sends; an in-flight one is not promised revoked),
+            explicit eviction (a full quota/partition says "not saved",
+            never a silent drop), and a retention limit that only expires
+            notes while the wall clock is valid. The mg_queue partition is
+            never borrowed. Without a cloud idempotency key (云侧待确认) a
+            note that went up whole unacknowledged is not retried blindly:
+            the screen says to check the Muse app.
+
+    config MUSE_OFFLINE_QUOTA_BYTES
+        int "Flash quota for waiting voice notes (bytes)"
+        depends on MUSE_OFFLINE_QUEUE
+        range 480000 4194304
+        default 2880000
+        help
+            The messages' share of the 4 MiB files partition: 2812.5 KiB
+            (six 15 s notes of 480,000 B). SPEC §8.5 proposed split:
+            messages 2812.5 / temp 468.75 / avatar 512 / subtitles 128 /
+            filesystem + safety 174.75 KiB. 提议, 待实测可写容量; every
+            write also checks the filesystem's real free space.
+
+    config MUSE_OFFLINE_KEEP_DAYS
+        int "Days an unsent voice note is kept"
+        depends on MUSE_OFFLINE_QUEUE
+        range 1 30
+        default 7
+        help
+            The retention limit (FR-13 privacy group, SPEC §8.5): 7 days
+            is the design target (提议, 待标定). A note is expired only
+            while the wall clock is valid; one enqueued with no valid
+            clock is never expired on a bad clock (T-12).
+
+    config MUSE_OFFLINE_DEPS
+        string
+        default "y" if MUSE_OFFLINE_QUEUE
+        default "n"
+
+    config MUSE_RECOVERY
+        bool "Error recovery prompts (FR-09/10/11)"
+        depends on MUSE_ENABLED && MUSE_FEEDBACK
+        default n
+        help
+            The product error recovery (muse_recovery.c, PRD FR-09/10/11,
+            SPEC §8.8/§9.3): understandable prompts with a recovery path.
+            The feedback engine's panel fault gets a prompt, a rate-limited
+            retry and a restart/service path. Update failures prompt with
+            a retry entry; a low battery defers the update; a boot that
+            finds the last update rolled back says so. Provisioning
+            failures are classified (password / timeout / not found /
+            security type / pairing / storage) with distinct prompts; a
+            portal-suspect network gets an internet probe (generate_204),
+            a captive portal is named with the device MAC shown for
+            whitelisting, and joined Wi-Fi is never reported as success on
+            its own. Probe URL/timeout, retry cadence and the low-battery
+            threshold are calibration placeholders (提议, 待标定).
 
     config MUSE_REALTIME_VOICE
         bool "Live voice calls with Muse (experimental)"
@@ -1104,25 +1422,28 @@ if MUSE_REALTIME_VOICE
             internal RAM and PSRAM, plus a calibrated speaker reference
             delay. If initialization fails, calls remain half-duplex.
 
+endif
+
+    # The L2 reference delay is needed wherever muse_aec.c is built: the live
+    # call path (MUSE_VOICE_SOFTWARE_AEC), the offline harness (MUSE_LOCAL_TEST)
+    # and the 216 front-end's fallback (MUSE_216_AEC_FRONTEND).
     config MUSE_VOICE_AEC_REF_DELAY_CHUNKS
         int "Speaker-to-mic reference delay in 20 ms chunks"
-        depends on MUSE_VOICE_SOFTWARE_AEC
+        depends on MUSE_VOICE_SOFTWARE_AEC || MUSE_LOCAL_TEST || MUSE_216_AEC_FRONTEND
         range 1 10
         default 2
         help
             Set per board after measuring the delay between a speaker write
-            and its echo in the microphone. The Waveshare 2.06 watch measured
-            about 50 ms, so two chunks place the reference within the AEC
-            filter's remaining adjustment range. Other boards need a bench
-            measurement before enabling this feature.
-
-endif
+            and its echo in the microphone (aec_cal cross-correlation, SPEC
+            §11.3). The Waveshare 2.06 watch measured about 50 ms, so two
+            chunks place the reference within the AEC filter's remaining
+            adjustment range. The 216 needs its own bench measurement (待标定).
 
     # Always defined, so idf_component.yml can key esp-sr on it in every build
     # (a bool whose dependencies are unmet isn't written to sdkconfig).
     config MUSE_VOICE_AEC_SR
         string
-        default "y" if MUSE_VOICE_SOFTWARE_AEC
+        default "y" if MUSE_VOICE_SOFTWARE_AEC || MUSE_216_AEC_FRONTEND || MUSE_LOCAL_TEST
         default "n"
 
     config MUSE_VOICE_SESSION_COMPACT_BUFFERS

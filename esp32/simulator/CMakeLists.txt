@@ -527,7 +527,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
     # The same UI built as for a board without Live calls, whose frames check the cards without the call's tick.
     add_executable(muse_confirm_disc_no_call_test tests/confirm_disc_harness.c ${caption_sources})
-    target_compile_definitions(muse_confirm_disc_no_call_test PRIVATE CONFIRM_NO_LIVE_CALL=1)
+    target_compile_definitions(muse_confirm_disc_no_call_test PRIVATE CONFIRM_NO_LIVE_CALL=1 CONFIG_MUSE_BOARD_WAVESHARE_S3_216=1)
     target_include_directories(muse_confirm_disc_no_call_test BEFORE PRIVATE tests/confirm_fakes)
     target_include_directories(muse_confirm_disc_no_call_test PRIVATE ${caption_includes})
     target_link_libraries(muse_confirm_disc_no_call_test PRIVATE ${caption_libraries})
@@ -539,8 +539,9 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
     add_test(NAME muse_confirm_disc_keypad COMMAND muse_confirm_disc_test keypad)
     add_test(NAME muse_confirm_disc_stuck COMMAND muse_confirm_disc_test stuck)
     add_test(NAME muse_confirm_disc_hold COMMAND muse_confirm_disc_test hold)
+    add_test(NAME muse_confirm_disc_216 COMMAND muse_confirm_disc_no_call_test 480 480 0)
     add_test(NAME muse_confirm_disc_keypad_no_call COMMAND muse_confirm_disc_no_call_test keypad)
-    set_tests_properties(muse_confirm_disc_keypad muse_confirm_disc_keypad_no_call muse_confirm_disc_stuck
+    set_tests_properties(muse_confirm_disc_216 muse_confirm_disc_keypad muse_confirm_disc_keypad_no_call muse_confirm_disc_stuck
         muse_confirm_disc_hold PROPERTIES
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
 
@@ -905,7 +906,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
          "muse_call_phase_t muse_call_phase(int *live_s) { if (live_s) *live_s = 0; return MUSE_CALL_NONE; }\n"
          "bool muse_call_available(void) { return false; }\n"
          "bool muse_call_supported(void) { return true; }\n")
-    foreach(lang en vi)
+    foreach(lang en)
         add_executable(muse_menu_layout_${lang}
             tests/menu_layout_harness.c
             "${CMAKE_CURRENT_BINARY_DIR}/menu_fakes/muse_call_stubs.c"
@@ -920,16 +921,6 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
             "${MUSE_COMPONENT_DIR}"
         )
         target_compile_definitions(muse_menu_layout_${lang} PRIVATE _POSIX_C_SOURCE=200809L)
-        if(lang STREQUAL "vi")
-            target_sources(muse_menu_layout_${lang} PRIVATE
-                "${MUSE_COMPONENT_DIR}/fonts/muse_font_latin_16.c"
-                "${MUSE_COMPONENT_DIR}/fonts/muse_font_vi_14.c"
-                "${MUSE_COMPONENT_DIR}/fonts/muse_font_vi_20.c"
-                "${MUSE_COMPONENT_DIR}/fonts/muse_font_vi_28.c"
-            )
-            target_compile_definitions(muse_menu_layout_${lang} PRIVATE
-                CONFIG_MUSE_LATIN_FONT=1 CONFIG_MUSE_UI_LANG_VI=1)
-        endif()
         target_compile_options(muse_menu_layout_${lang} PRIVATE -Wall -Wextra -Wpedantic)
         target_link_libraries(muse_menu_layout_${lang} PRIVATE ${MUSE_SIM_LVGL_TARGET} ${MUSE_SIM_SDL_TARGET} Threads::Threads m)
         if(APPLE)
@@ -948,9 +939,103 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_simulator.py
             add_test(NAME muse_settings_menu_${lang}_${size} COMMAND muse_menu_layout_${lang} ${wh})
         endforeach()
     endforeach()
+    # The runtime English/Chinese switch (muse_lang.c): preference vs locale,
+    # English fallback, and the zh subset fallback on the three UI sizes.
+    add_executable(muse_lang_runtime_test tests/lang_runtime_harness.c
+        "${MUSE_COMPONENT_DIR}/muse_lang.c"
+        "${MUSE_COMPONENT_DIR}/muse_text.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_16.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_20.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_28.c"
+    )
+    target_include_directories(muse_lang_runtime_test PRIVATE
+        tests/settings_fakes compat ../tests/link_fakes "${MUSE_COMPONENT_DIR}")
+    target_compile_definitions(muse_lang_runtime_test PRIVATE
+        _POSIX_C_SOURCE=200809L CONFIG_MUSE_UI_LANG_ZH=1)
+    target_compile_options(muse_lang_runtime_test PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(muse_lang_runtime_test PRIVATE ${MUSE_SIM_LVGL_TARGET} ${MUSE_SIM_SDL_TARGET} Threads::Threads m)
+    if(APPLE)
+        target_compile_definitions(muse_lang_runtime_test PRIVATE _DARWIN_C_SOURCE)
+        target_link_libraries(muse_lang_runtime_test PRIVATE ${MUSE_SIM_IOKIT_FRAMEWORK})
+    endif()
+    if(MUSE_SIM_WARNINGS_AS_ERRORS)
+        target_compile_options(muse_lang_runtime_test PRIVATE -Werror)
+    endif()
+    if(MUSE_SIM_SANITIZERS)
+        target_compile_options(muse_lang_runtime_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(muse_lang_runtime_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_lang_runtime COMMAND muse_lang_runtime_test)
+    # The product settings' layout (muse_settings_product.c): finger-sized rows
+    # and back control, the per-panel safe-area inset (rounded-square, square,
+    # round), scroll reachability and the one-time pull-down hint.
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/product_fakes/esp_app_desc.h"
+         "#include \"${CMAKE_CURRENT_SOURCE_DIR}/../tests/link_fakes/esp_app_desc.h\"\n")
+    add_executable(muse_settings_product_layout_test tests/settings_product_layout_harness.c
+        "${MUSE_COMPONENT_DIR}/muse_lang.c"
+        "${MUSE_COMPONENT_DIR}/muse_text.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_16.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_20.c"
+        "${MUSE_COMPONENT_DIR}/fonts/muse_font_zh_28.c"
+    )
+    target_include_directories(muse_settings_product_layout_test PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/product_fakes" compat "${MUSE_COMPONENT_DIR}")
+    target_compile_definitions(muse_settings_product_layout_test PRIVATE
+        _POSIX_C_SOURCE=200809L CONFIG_MUSE_SETTINGS_PRODUCT=1 CONFIG_MUSE_UI_LANG_ZH=1
+        CONFIG_MUSE_AVATAR_SYNC=1   # the Account avatar opt-in row (fake muse_avatar_select)
+        CONFIG_MUSE_TTS_POLICY=1)   # the voice-mode rows and TTS notice (fake policy)
+    target_compile_options(muse_settings_product_layout_test PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(muse_settings_product_layout_test PRIVATE
+        ${MUSE_SIM_LVGL_TARGET} ${MUSE_SIM_SDL_TARGET} Threads::Threads m)
+    if(APPLE)
+        target_compile_definitions(muse_settings_product_layout_test PRIVATE _DARWIN_C_SOURCE)
+        target_link_libraries(muse_settings_product_layout_test PRIVATE ${MUSE_SIM_IOKIT_FRAMEWORK})
+    endif()
+    if(MUSE_SIM_WARNINGS_AS_ERRORS)
+        target_compile_options(muse_settings_product_layout_test PRIVATE -Werror)
+    endif()
+    if(MUSE_SIM_SANITIZERS)
+        target_compile_options(muse_settings_product_layout_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(muse_settings_product_layout_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_settings_product_216 COMMAND muse_settings_product_layout_test 480 480 0 40
+             "${CMAKE_CURRENT_BINARY_DIR}/settings-product-216.ppm")
+    add_test(NAME muse_settings_product_square COMMAND muse_settings_product_layout_test 480 480 0 0)
+    add_test(NAME muse_settings_product_round_360 COMMAND muse_settings_product_layout_test 360 360 1 0
+             "${CMAKE_CURRENT_BINARY_DIR}/settings-product-round-360.ppm")
+    add_test(NAME muse_settings_product_round_466 COMMAND muse_settings_product_layout_test 466 466 1 0)
     get_property(settings_tests DIRECTORY PROPERTY TESTS)
     list(FILTER settings_tests INCLUDE REGEX "^muse_settings_")
     set_tests_properties(${settings_tests} PROPERTIES ENVIRONMENT "${MUSE_SIM_TEST_ENVIRONMENT}" TIMEOUT 30)
+    # The product status bar (muse_status_bar.c): battery icon + NN%, clock and
+    # the Wi-Fi state -> glyph/color/slash mapping on the face's status row.
+    add_executable(muse_status_bar_test tests/status_bar_harness.c)
+    target_include_directories(muse_status_bar_test PRIVATE compat "${MUSE_COMPONENT_DIR}")
+    target_compile_definitions(muse_status_bar_test PRIVATE
+        _POSIX_C_SOURCE=200809L CONFIG_MUSE_STATUS_BAR=1 CONFIG_MUSE_STANDBY_CLOCK=0)
+    target_compile_options(muse_status_bar_test PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(muse_status_bar_test PRIVATE
+        ${MUSE_SIM_LVGL_TARGET} ${MUSE_SIM_SDL_TARGET} Threads::Threads m)
+    if(APPLE)
+        target_compile_definitions(muse_status_bar_test PRIVATE _DARWIN_C_SOURCE)
+        target_link_libraries(muse_status_bar_test PRIVATE ${MUSE_SIM_IOKIT_FRAMEWORK})
+    endif()
+    if(MUSE_SIM_WARNINGS_AS_ERRORS)
+        target_compile_options(muse_status_bar_test PRIVATE -Werror)
+    endif()
+    if(MUSE_SIM_SANITIZERS)
+        target_compile_options(muse_status_bar_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(muse_status_bar_test PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
+    add_test(NAME muse_status_bar_host COMMAND "${Python3_EXECUTABLE}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_status_bar.py"
+             --binary "$<TARGET_FILE:muse_status_bar_test>")
+    set_tests_properties(muse_status_bar_host PROPERTIES
+        ENVIRONMENT "${MUSE_SIM_TEST_ENVIRONMENT}" TIMEOUT 60)
     include("${CMAKE_CURRENT_SOURCE_DIR}/avatar_theme_tests.cmake")
 
 endif()

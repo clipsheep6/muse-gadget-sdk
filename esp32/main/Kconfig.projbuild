@@ -274,9 +274,9 @@ menu "ESP32 Device SDK"
             the request in retained RAM, replies "restarting" and restarts,
             and the next boot runs the update before the control session, BLE
             or the tunnel take any memory (ota.h). An update that does not
-            install is reported by the next request. BLE setup updates, and
-            an image still pending verification, run in the session as
-            before.
+            install is reported by the next request for the same URL. BLE
+            setup updates, and an image still pending verification, run in
+            the session as before.
 
     config HOMEHUB_SUPPORT_BUG_REPORT
         bool "Enable private support bug reporting"

@@ -34,6 +34,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_charge_dark.c"
         "muse_charge_dark_core.c"
         "muse_charged.c"        # Sleep when charged: what counts as charged, pure C
+        "muse_charge_limit.c"   # Battery charge limit: the charger enable state machine, pure C
         "muse_status_conn.c"
         "muse_mic_ring.c"
         "muse_turn_dot.c"
@@ -98,6 +99,11 @@ if(CONFIG_MUSE_ENABLED)
         # The LVGL UI: the face, home, menu, Settings, keypad and passcode screens. The v1.0 home's icon set and
         # passcode screens only with BLE gadget audio (muse_home_ui.h).
         list(APPEND srcs "muse_ui.c")
+        if(CONFIG_MUSE_AVATAR_SYNC)
+            # muse_ui.c's unconditional fallback still: crisp setup/face image
+            # whenever no clip frame or personal still is available.
+            list(APPEND embed "${COMPONENT_DIR}/../../avatar/potato_still.rgb565")
+        endif()
         if(CONFIG_MUSE_GADGET_BLE_AUDIO)
             list(APPEND srcs "muse_icons.c")
         endif()
@@ -110,7 +116,19 @@ if(CONFIG_MUSE_ENABLED)
     endif()
     if(CONFIG_MUSE_VOICE_SESSION)
         list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
-        list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
+        if(CONFIG_MUSE_LOCAL_TEST)
+            list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest bench only
+        endif()
+        if(CONFIG_MUSE_TTS_POLICY)
+            # Mode B voice replies: provider policy + Settings (FR-01/FR-13).
+            list(APPEND srcs "muse_tts_policy.c" "muse_tts_key.c")
+        endif()
+        if(CONFIG_MUSE_TTS_EDGE)
+            list(APPEND srcs "muse_tts_drm.c" "muse_tts_edge.c")
+        endif()
+        if(CONFIG_MUSE_TTS_AZURE)
+            list(APPEND srcs "muse_tts_azure.c")   # keyed second provider (default off)
+        endif()
         if(CONFIG_MUSE_RESEND_NOTES)
             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again
         endif()
@@ -122,14 +140,61 @@ if(CONFIG_MUSE_ENABLED)
             if(CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER)
                 list(APPEND srcs "muse_call_register.c")   # a call registers the device on its own connection
             endif()
-            if(CONFIG_MUSE_VOICE_SOFTWARE_AEC)
-                list(APPEND srcs "muse_aec.c")
-            endif()
+        endif()
+        if(CONFIG_MUSE_VOICE_SOFTWARE_AEC OR CONFIG_MUSE_LOCAL_TEST OR CONFIG_MUSE_216_AEC_FRONTEND)
+            # L2 software AEC: the live-call hands-free path, the offline harness
+            # and the 216 front-end's fallback all feed it (muse_aec.h).
+            list(APPEND srcs "muse_aec.c")
         endif()
     else()
         list(APPEND srcs "muse_chat_link.c")   # text replies over Link's session
     endif()
     list(APPEND srcs "muse_chat_text.c")
+    if(CONFIG_MUSE_KEY_ROLES)
+        # Product key roles + semantic dispatch (P1-T4, SPEC §5.4).
+        list(APPEND srcs "muse_key_roles.c")
+    endif()
+    if(CONFIG_MUSE_FEEDBACK)
+        # Feedback contract engine (P1-T5): earcons, Silent/DND, fallback ladder.
+        list(APPEND srcs "muse_feedback.c")
+    endif()
+    if(CONFIG_MUSE_FEEDBACK AND CONFIG_MUSE_KEY_ROLES)
+        # Start-earcon gate (P1-T6): voice press seam -> feedback earcon + G5 timepoints.
+        list(APPEND srcs "muse_press_gate.c")
+    endif()
+    if(CONFIG_MUSE_DISPLAY_FSM)
+        # Display state machine + AMOLED burn-in protection (P1-T8, SPEC §5.2).
+        list(APPEND srcs "muse_display_fsm.c")
+    endif()
+    if(CONFIG_MUSE_REPLAY)
+        # Local reply replay cache + subtitle persistence (P1-T7, FR-03).
+        list(APPEND srcs "muse_replay.c")
+    endif()
+    if(CONFIG_MUSE_CONTROL_UI)
+        # Pull-down control bar + boundary adjustment (P1-T9, FR-15/16).
+        list(APPEND srcs "muse_control_ui.c")
+    endif()
+    if(CONFIG_MUSE_SETTINGS_PRODUCT)
+        # Product settings: nine groups + delete scopes (P1-T10, FR-13).
+        list(APPEND srcs "muse_settings_product.c")
+    endif()
+    if(CONFIG_MUSE_STATUS_BAR)
+        # Status bar: battery icon + wall clock (P1-T11, FR-14).
+        list(APPEND srcs "muse_status_bar.c")
+    endif()
+    if(CONFIG_MUSE_LOCAL_TEST)
+        # Offline audio / UX test harness (P1-T15/T16 implementation part):
+        # console commands, local TTS provider, AEC delay calibration scaffold.
+        list(APPEND srcs "muse_local_test.c" "muse_aec_cal.c")
+    endif()
+    if(CONFIG_MUSE_OFFLINE_QUEUE)
+        # Offline voice-note queue + flash persistence (P1-T12, FR-12).
+        list(APPEND srcs "muse_offline.c")
+    endif()
+    if(CONFIG_MUSE_RECOVERY)
+        # Error recovery prompts (P1-T12, FR-09/10/11).
+        list(APPEND srcs "muse_recovery.c")
+    endif()
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
     elseif(CONFIG_MUSE_CJK_FONT_NOTO_TC)
@@ -145,15 +210,15 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_EMOJI)
         list(APPEND srcs "fonts/muse_font_emoji_16.c")   # captions' emoji
     endif()
-    if(CONFIG_MUSE_UI_LANG_VI)
-        # Montserrat's Vietnamese letters, for the menu and the pairing card
-        list(APPEND srcs "fonts/muse_font_vi_12.c" "fonts/muse_font_vi_14.c"
-                         "fonts/muse_font_vi_20.c" "fonts/muse_font_vi_28.c")
-    endif()
-    if(CONFIG_MUSE_UI_LANG_PT_BR)
-        # Montserrat's Portuguese letters: menu, pairing card, settings pages
-        list(APPEND srcs "fonts/muse_font_pt_12.c" "fonts/muse_font_pt_14.c" "fonts/muse_font_pt_16.c"
-                         "fonts/muse_font_pt_20.c" "fonts/muse_font_pt_28.c")
+    if(CONFIG_MUSE_UI_LANG_ZH)
+        # The fixed UI's Chinese: Noto Sans SC subsets at the UI sizes
+        # (tools/muse/gen_zh_ui_fonts.sh), the zh tables' characters only;
+        # 28 px holds just the titles'. The full 16 px CJK font covers the
+        # 16 px text when built, so its subset ships only without it.
+        list(APPEND srcs "fonts/muse_font_zh_20.c" "fonts/muse_font_zh_28.c")
+        if(NOT CONFIG_MUSE_CJK_FONT)
+            list(APPEND srcs "fonts/muse_font_zh_16.c")
+        endif()
     endif()
     # The v1.0 UI's type at the panel's size (muse_type.c, tools/muse/gen_ui_assets.py):
     # only the board's own set, with CONFIG_MUSE_UI_PANEL_TYPE.
@@ -215,7 +280,12 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_reterminal_sticky.c")
         list(APPEND srcs "boards/board_reterminal_sticky_eink.cpp")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_216)
-        list(APPEND srcs "boards/board_waveshare_s3_216.c" "boards/muse_lcd_bands.c")
+        list(APPEND srcs "boards/board_waveshare_s3_216.c" "boards/muse_lcd_bands.c"
+                         "boards/pcf85063.c")   # RTC on the shared I2C bus (P1-T11, SPEC §7.2)
+        if(CONFIG_MUSE_216_AEC_FRONTEND)
+            # Board-side L1 AEC front-end: ES7210 TDM echo-ref + direct esp-sr AEC (P1-T15).
+            list(APPEND srcs "boards/s3_216_afe.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_206)
         list(APPEND srcs "boards/board_waveshare_s3_206.c" "boards/muse_lcd_bands.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_RLCD42)
@@ -315,6 +385,11 @@ if(CONFIG_MUSE_ENABLED)
             "wg1200_card_prompt.c"
             "wg1200_station_gps.c"
             "wg1200_weather.c")
+    elseif(CONFIG_MUSE_BOARD_AIDOL_P4)
+        list(APPEND srcs "boards/board_aidol_p4.c" "boards/aidol_power.c")
+        if(CONFIG_MUSE_216_AEC_FRONTEND)
+            list(APPEND srcs "boards/s3_216_afe.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_P4_LCD35)
         list(APPEND srcs "boards/board_waveshare_p4_lcd35.c")
         if(CONFIG_MUSE_P4_CSI_CAMERA)
@@ -355,6 +430,17 @@ if(CONFIG_MUSE_ENABLED)
             # The C refers to the pack's symbols only when it is embedded, at any
             # optimization level.
             set_source_files_properties("muse_avatar_motion.c" PROPERTIES COMPILE_DEFINITIONS "MUSE_AVATAR_BUILTIN_PACK=1")
+        endif()
+        if(CONFIG_MUSE_AVATAR_BUILTIN_MOTION)
+            if(NOT CONFIG_MUSE_AVATAR_FILE_MOTION)
+                configure_file("${COMPONENT_DIR}/../../avatar/potato_pack.dat" "${CMAKE_CURRENT_BINARY_DIR}/avatar_builtin.mav" COPYONLY)
+                list(APPEND embed "${CMAKE_CURRENT_BINARY_DIR}/avatar_builtin.mav")
+            endif()
+            if(NOT "${CONFIG_MUSE_AVATAR_ANIMATIONS_PACK}" STREQUAL "")
+                set_source_files_properties("muse_avatar_motion.c" PROPERTIES COMPILE_DEFINITIONS "MUSE_AVATAR_BUILTIN_PACK=1;MUSE_AVATAR_BUILTIN_MOTION=1")
+            else()
+                set_source_files_properties("muse_avatar_motion.c" PROPERTIES COMPILE_DEFINITIONS "MUSE_AVATAR_BUILTIN_MOTION=1")
+            endif()
         endif()
     endif()
     if(CONFIG_MUSE_VIDEO)
@@ -411,6 +497,7 @@ set(muse_priv_requires
     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi
     esp_driver_pcnt efuse bootloader_support app_update esp_partition esp_mm
+    esp_hal_wdt   # RTC watchdog HAL (boards/aidol_power.c preflight supervision)
     # The Sticky's microSD (CONFIG_MUSE_STICKY_SD). Requirements are resolved
     # before Kconfig values exist, so these can't depend on it; only the code does.
     fatfs esp_driver_sdspi sdmmc)
@@ -429,6 +516,12 @@ if(IDF_TARGET STREQUAL "esp32s31")
     list(APPEND muse_priv_requires esp_driver_jpeg esp_driver_ppa)
 endif()
 list(APPEND muse_priv_requires muse_wakeword)   # registers empty unless MUSE_WAKEWORD_ENABLE
+if(CONFIG_MUSE_TTS_EDGE)
+    list(APPEND muse_priv_requires espressif__esp_websocket_client)   # Edge TTS WSS (muse_tts_edge.c)
+endif()
+if(CONFIG_MUSE_OFFLINE_QUEUE)
+    list(APPEND muse_priv_requires joltwallet__littlefs)   # offline queue "files" mount (muse_offline.c)
+endif()
 
 idf_component_register(
     SRCS ${srcs}
