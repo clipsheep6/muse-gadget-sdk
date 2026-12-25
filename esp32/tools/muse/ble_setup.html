@@ -94,6 +94,21 @@
     </section>
 
     <section>
+      <h2>Voice (TTS)</h2>
+      <label for="tts-provider">Provider <span class="dim">(a keyed one, e.g. azure; Edge needs no key)</span></label>
+      <input id="tts-provider" type="text" autocomplete="off" maxlength="15" placeholder="azure">
+      <label for="tts-key">API key <span class="dim">(stored on the gadget, never echoed back)</span></label>
+      <input id="tts-key" type="password" autocomplete="off" maxlength="256">
+      <label for="tts-region">Region <span class="dim">(Azure only, e.g. eastasia)</span></label>
+      <input id="tts-region" type="text" autocomplete="off" maxlength="64">
+      <button id="tts-save">Save key</button>
+      <button id="tts-clear" class="secondary">Clear key</button>
+      <label for="tts-fallback">Backup provider <span class="dim">(takes over after repeated voice failures; empty = none)</span></label>
+      <input id="tts-fallback" type="text" autocomplete="off" maxlength="15">
+      <button id="tts-fallback-save" class="secondary">Save backup</button>
+    </section>
+
+    <section>
       <h2>Sound &amp; sleep</h2>
       <label>Volume <span id="volume-v"></span></label>
       <input id="volume" type="range" min="0" max="100">
@@ -367,6 +382,24 @@ $('hatch-save').onclick = async () => {
 $('host').oninput = () => { edited.host = true; };
 $('vm').oninput = () => { edited.vm = true; };
 $('hatch-test').onclick = () => send('hatch.test');
+
+$('tts-save').onclick = async () => {
+  const p = $('tts-provider').value.trim();
+  if (!p) { log('Enter a provider name', 'bad'); return; }
+  const key = $('tts-key').value.trim();
+  if (!key) { log('Enter an API key (or use Clear key)', 'bad'); return; }
+  const steps = [['tts.key', `${p}:${key}`]];
+  const region = $('tts-region').value.trim();
+  if (region) steps.push(['tts.region', `${p}:${region}`]);
+  await sendSteps(steps, 'TTS key');
+  $('tts-key').value = '';
+};
+$('tts-clear').onclick = () => {
+  const p = $('tts-provider').value.trim();
+  if (!p) { log('Enter a provider name', 'bad'); return; }
+  send('tts.key', `${p}:`);
+};
+$('tts-fallback-save').onclick = () => send('tts.fallback', $('tts-fallback').value.trim());
 
 for (const [id, cmd, fmt] of [['volume', 'volume', v => `${v}%`], ['mic', 'mic_gain', v => `${v} dB`],
                               ['bright', 'brightness', v => `${v}%`]]) {

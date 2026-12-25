@@ -51,7 +51,7 @@ int main(int argc, char **argv)
 
 WIN = 10 * 60 * 1000 * 1000
 PROVISIONING = ["wifi.ssid", "wifi.pass", "wifi.connect", "wifi.forget", "hatch.host", "hatch.vm", "hatch.token",
-                "hatch.token+"]
+                "hatch.token+", "tts.key", "tts.region", "tts.fallback"]
 
 
 class MuseBleGate(unittest.TestCase):
@@ -170,6 +170,8 @@ class MuseBleGate(unittest.TestCase):
         self.assertIn("return muse_link_set_up_or_unreadable() || muse_settings_token_set_or_unreadable();", ble)
         # The writes also need a passkey-authenticated bond (the code on the screen).
         self.assertIn(".flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN,", ble)
+        # A TTS provider's API key is a secret: report never echoes its value.
+        self.assertIn('!strcmp(cmd, "tts.key")', ble[ble.index("static void report("):ble.index("static void run_command(")])
 
 
 if __name__ == "__main__":

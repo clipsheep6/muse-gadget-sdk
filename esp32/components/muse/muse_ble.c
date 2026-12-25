@@ -46,6 +46,10 @@
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "wg1200_card_prompt.h"
 #endif
+#if CONFIG_MUSE_TTS_POLICY
+#include "muse_tts_policy.h"
+#include "muse_tts_key.h"
+#endif
 
 static const char *TAG = "muse_ble";
 
@@ -236,7 +240,8 @@ static void forget_link_secrets(void)
 static void report(const char *cmd, const char *v, const char *res)
 {
     bool secret = !strcmp(cmd, "wifi.pass") || !strncmp(cmd, "hatch.token", 11) ||
-                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy");
+                  !strcmp(cmd, "sdk_token") || !strcmp(cmd, "wifi_proxy") ||
+                  !strcmp(cmd, "tts.key");
     snprintf(s_last, sizeof(s_last), "%s: %s", cmd, res);
     ESP_LOGI(TAG, "cmd %s%s%s -> %s", cmd, secret ? "" : "=", secret ? "" : v, res);
     muse_state_poke();
@@ -347,6 +352,34 @@ static void run_command(char *cmd, muse_line_origin_t origin)
         muse_settings_set_brightness(n);
     } else if (!strcmp(cmd, "sleep") && parse_int(v, 0, 3600, &n)) {
         muse_settings_set_sleep_s(n);
+#if CONFIG_MUSE_TTS_POLICY
+    } else if (!strcmp(cmd, "tts.key") || !strcmp(cmd, "tts.region")) {
+        /* "provider:value"; an empty value clears. The key is a secret: report
+         * never echoes it. Only a registered provider takes one. */
+        const char *sep = strchr(v, ':');
+        char prov[16];
+        if (!sep || (size_t)(sep - v) == 0 || (size_t)(sep - v) >= sizeof prov) {
+            res = "error: use provider:value";
+        } else {
+            memcpy(prov, v, (size_t)(sep - v));
+            prov[sep - v] = '\0';
+            bool known = false;
+            for (size_t i = 0; i < muse_tts_policy_provider_count(); i++) {
+                if (!strcmp(prov, muse_tts_policy_provider_name(i))) { known = true; break; }
+            }
+            if (!known) {
+                res = "error: unknown provider";
+            } else {
+                const char *val = sep + 1;
+                bool ok = !strcmp(cmd, "tts.key") ? muse_tts_key_set(prov, val) : muse_tts_region_set(prov, val);
+                res = ok ? (val[0] ? "ok: saved" : "ok: cleared") : "error: not saved (too long?)";
+            }
+        }
+    } else if (!strcmp(cmd, "tts.fallback")) {
+        /* The standby provider the policy switches to after repeated failures. */
+        res = muse_tts_policy_set_fallback_provider(v) ? (v[0] ? "ok: fallback set" : "ok: fallback cleared")
+                                                       : "error: unknown provider";
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     } else if (!wireless && wg1200_card_prompt_command(cmd, v, &res)) {
         /* card.prompt=, card.prompt+= and card.prompt?: the USB console only */
