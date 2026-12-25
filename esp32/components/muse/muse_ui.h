@@ -117,6 +117,11 @@ void muse_ui_image_hide_after(int ms);
  * and every control work as on the plain face.
  */
 void muse_ui_face_bg_set(uint16_t *px);
+/* Avatar gate (product seam, FR-13 "Show avatar"): a callback the face consults
+ * each frame; false hides the avatar (Pixel Muse and the face picture) while the
+ * ring, labels and captions stay. NULL gate keeps upstream (always shown).
+ * Register any task; the pointer is read on the LVGL task only. */
+void muse_ui_set_avatar_gate(bool (*enabled)(void));
 /* The avatar's plain picture (the JPEG decoded at the panel's size: no Size,
  * no scrim), handed over like muse_ui_face_bg_set's (takes px, NULL for none;
  * any task). The calling screen shows it at 40 % behind

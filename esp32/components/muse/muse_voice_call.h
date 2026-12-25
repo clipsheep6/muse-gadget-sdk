@@ -62,6 +62,19 @@ typedef enum {
     MUSE_VOICE_CALL_EV_SAY_AGAIN, /* push-to-talk: Muse dropped the last hold's input unanswered */
 } muse_voice_call_ev_t;
 
+/* Product voice-mode seam (FR-13). allowed() gates muse_voice_call_ready():
+ * false resolves the press to a turn instead of a call (the mode is B, or the
+ * account has no realtime). outcome() reports the account's verdict on the
+ * session task: 0 once a call goes live, else the HTTP status that rejected it
+ * (404: realtime not enabled for this account). Both answer at once; outcome
+ * may persist a changed verdict (NVS). NULL keeps every call allowed and no
+ * report. Register once at startup; the struct must stay valid (a static). */
+typedef struct {
+    bool (*allowed)(void);
+    void (*outcome)(int status);
+} muse_voice_call_gate_t;
+void muse_voice_call_set_gate(const muse_voice_call_gate_t *gate);
+
 /* Set up, on Wi-Fi and with the session started: a tap can start a call. */
 bool muse_voice_call_ready(void);
 /* Starts a call (a new one each time); MUSE_VOICE_CALL_EV_ENDED always follows. */

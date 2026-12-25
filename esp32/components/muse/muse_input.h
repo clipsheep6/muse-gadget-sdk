@@ -145,6 +145,17 @@ void muse_input_keep_lit(const char *why);
  * lights. The passcode's "screen stays on" follows it. Any task. */
 bool muse_input_charged_hold(void);
 
+/* The battery charge-limit settings (chg_prot / chg_limit) were just
+ * written: the input task re-reads the power and applies them at once
+ * (muse_charge_limit.h), instead of waiting for the next 2 s / 10 s read.
+ * Any task; the settings page calls it after its save. */
+void muse_input_charge_settings_changed(void);
+
+/* The charge-limit controller is holding at the limit right now (charging
+ * paused with USB in). Settings > Battery & charging shows it as a note.
+ * Any task; a display-only read of the input task's state. */
+bool muse_input_charge_holding(void);
+
 /* A user's touch on the panel (its touch-down; a bench press or injected
  * touch alike), from any task, the LVGL read included: the input task hands
  * it to link modes (sleep -> ready) without waiting on BLE here. */
@@ -207,6 +218,13 @@ bool muse_input_talk_choice(void);
 
 /* MUSE_BTN_* edges, consumed by the existing input task. */
 void muse_input_inject(unsigned events);
+
+/* Product key-role classifier (muse_key_roles.c): the input task calls it
+ * every poll with the merged MUSE_BTN_* edges (0 too, so gesture windows
+ * expire); it returns the edges the built-in gestures should see, consuming
+ * or deferring the rest. Set before muse_input_start(). NULL: built-in
+ * behavior. The filter runs on the input task. */
+void muse_input_set_edge_filter(unsigned (*filter)(unsigned ev));
 
 /* Plays the goodbye animation and powers off (from the input task). */
 void muse_input_request_power_off(void);

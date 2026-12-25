@@ -90,3 +90,10 @@ esp_err_t muse_pmu_power_off(void);
  * driver returned, and a failed read cuts nothing. VBUS that rises after
  * that sample isn't seen: no interlock with the PMU's own power path. */
 esp_err_t muse_pmu_power_off_if_battery_below(int pct);
+
+/* The cell charger's enable (REG18[1], muse_board_t.charge_enable): off
+ * pauses charging, on hands back to the chip's own CC/CV/termination. Only
+ * that bit changes (read-modify-write, then read back to verify); charge
+ * current, voltage and termination are never written. ESP_ERR_INVALID_STATE
+ * without a PMU; a failed or unverified write returns an error. */
+esp_err_t muse_pmu_charge_enable(bool on);

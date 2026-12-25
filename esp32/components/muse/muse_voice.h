@@ -36,6 +36,34 @@
  */
 esp_err_t muse_voice_start(QueueHandle_t queue);
 
+/* Talk-press gate (product seam, FR-02): observers run on the voice task
+ * between a press and its turn's mic-open. ready_feedback fires when the
+ * press's listening ring lights — the ready light, not the mic opening.
+ * preroll runs once the hold is confirmed (awake or waking) and the turn can
+ * record, before the mic opens: it may block for a short start sound and
+ * returns true when one played, so the loop skips that sound's capture tail
+ * before the turn's first uplink sample (a barge-in record() drains its own).
+ * first_sample fires at that first uplink sample. NULL hooks (or a NULL gate)
+ * keep the upstream sequence. Register any task; the struct must stay valid
+ * (a static). */
+typedef struct {
+    void (*ready_feedback)(void);
+    bool (*preroll)(void);
+    void (*first_sample)(void);
+} muse_voice_press_gate_t;
+void muse_voice_set_press_gate(const muse_voice_press_gate_t *gate);
+
+/* Capture gate (product seam, SPEC §6.3 mic-off): a veto consulted before any
+ * mic capture opens — a talk/wake turn, a call, a client's capture — and before
+ * the wake-word tap feeds the detector. True blocks: nothing records, sends or
+ * queues, and the wake detector hears nothing; the press still wakes the screen
+ * and gets a "Mic off" caption. NULL gate keeps upstream (never blocked).
+ * Register any task; the pointer is read on the voice task only. */
+void muse_voice_set_capture_gate(bool (*blocked)(void));
+/* Whether capture is blocked now (the gate, or false with none). Any task;
+ * the wake-word indicator reads it so it never claims to listen while off. */
+bool muse_voice_capture_blocked(void);
+
 /* UI-loop state, including startup and teardown. PTT is pinned for the call. */
 typedef enum {
     MUSE_VOICE_VIEW_NONE,
@@ -129,6 +157,13 @@ void muse_voice_request_loopback(void);
 
 /* Bench test: decodes and plays a built-in MP3 reply. */
 void muse_voice_request_mp3test(void);
+
+#if CONFIG_MUSE_LOCAL_TEST
+/* Offline AEC bench (the local test harness): op is MUSE_LT_AEC_* and arg its
+ * parameter (tone Hz, record ms). Runs on the voice task when idle; results
+ * go to the serial console. Wakes the device. */
+void muse_voice_request_aec(int op, int arg);
+#endif
 
 #if CONFIG_MUSE_SOUND_PLAY
 /* sound.play: the voice task runs and the board has a speaker. Any task. */

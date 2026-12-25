@@ -35,7 +35,10 @@
  *                        kept in RAM and saved only at an empty hatch.token+;
  *                        a hatch.token+ without earlier parts is refused),
  *                        hatch.test, volume, mic_gain,
- *                        brightness, sleep
+ *                        brightness, sleep, tts.key / tts.region
+ *                        (=provider:value, a keyed TTS provider's credentials;
+ *                        the key is never echoed), tts.fallback (=provider,
+ *                        the standby TTS provider; empty clears)
  *   STATUS (read/notify) JSON snapshot; notifies a short result after each CMD
  *
  * Both require an encrypted, MITM-protected link: the phone pairs with the

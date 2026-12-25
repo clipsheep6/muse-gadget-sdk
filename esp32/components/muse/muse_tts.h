@@ -49,6 +49,16 @@
 extern "C" {
 #endif
 
+/* One catalog voice (FR-13): the id passed to the provider's voice setter,
+ * a friendly display name (an EN key the settings UI translates via T()) and
+ * its locale, e.g. { "zh-CN-YunxiNeural", "Yunxi", "zh-CN" }. Compile-time
+ * constant tables; the policy registry only keeps the pointer. */
+typedef struct {
+    const char *id;      /* <= 63 bytes (the policy's NVS voice field) */
+    const char *name;
+    const char *locale;
+} muse_tts_voice_t;
+
 typedef enum {
     MUSE_TTS_IDLE,     /* nothing started, or cancelled */
     MUSE_TTS_RUNNING,  /* fetching: read what has arrived */

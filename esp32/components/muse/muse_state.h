@@ -57,6 +57,11 @@ typedef struct {
     bool has_temp;
     int temp_c;
     int remaining_mah, full_mah;
+    /* The last read_power failed (P1-T11, SPEC §7.1): battery and charge
+     * state are unknown — the UI says so, never 0% or a stale charge state.
+     * The next good reading clears it. Trailing, so a board's positional
+     * {pct, mv, charging, usb} reading keeps its meaning. */
+    bool unknown;
     /* A battery is connected but this reading has no percentage for it
      * (battery_pct -1): the gauge off, or a read that failed. Set only by a
      * reader that can tell the two apart (muse_pmu_read_power_gauged); false

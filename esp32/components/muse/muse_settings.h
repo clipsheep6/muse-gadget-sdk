@@ -88,9 +88,21 @@ typedef enum {
 typedef void (*muse_setting_cb_t)(muse_setting_t what);
 
 esp_err_t muse_settings_init(void);
+/* Product settings keys (P1-T10, SPEC §6.3): the additive settings module
+ * (muse_settings_product.c) owns their meaning; they share this namespace so
+ * one save path serves them and an owner change wipes them with the rest.
+ * Valid after muse_settings_init(). The getter leaves def when no key is
+ * stored; the setter saves at once (the save_u8 path) and notifies nothing:
+ * the product module applies the change itself. */
+uint8_t muse_settings_product_u8(const char *key, uint8_t def);
+void muse_settings_set_product_u8(const char *key, uint8_t v);
+
 void muse_settings_set_listener(muse_setting_cb_t cb);
 #if CONFIG_MUSE_AVATAR_SYNC
 muse_avatar_source_t muse_settings_avatar_source(void);
+/* Whether a source choice is stored; none means auto-selection may pick one
+ * (CONFIG_MUSE_AVATAR_AUTO_PERSONAL). */
+bool muse_settings_avatar_source_chosen(void);
 /* Call from the backend's flash-safe worker, not a UI event handler. */
 esp_err_t muse_settings_set_avatar_source(muse_avatar_source_t source);
 #endif
@@ -192,6 +204,10 @@ bool muse_settings_volume_is_ram(void);
 int muse_settings_saved_speaker_volume(void);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
+/* The factory brightness a unit that never chose one uses (1..100), set before
+ * muse_settings_init(); NVS "bright" overrides it once the person adjusts. The
+ * 216 product default is 70 (SPEC §6.2, AMOLED burn-in). Not saved itself. */
+void muse_settings_set_brightness_default(int pct);
 #if CONFIG_MUSE_BRIGHTNESS_FLOOR
 /* The lowest brightness a person can choose: what the device set (1..100, before muse_settings_init()), else 10. */
 int muse_settings_brightness_min(void);

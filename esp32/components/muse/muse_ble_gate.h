@@ -19,8 +19,9 @@
 /*
  * Muse's phone setup service (muse_ble.c, Wi-Fi builds): which writes it
  * takes. Every write needs a passkey-authenticated LE Secure Connections
- * bond (the code on the screen). The ones that change the gadget's Wi-Fi or
- * Muse account (Wi-Fi credentials, the Muse host, VM and token) are taken
+ * bond (the code on the screen). The ones that change the gadget's Wi-Fi,
+ * Muse account or TTS provider setup (Wi-Fi credentials, the Muse host, VM
+ * and token, a TTS provider's key/region/fallback) are taken
  * only while the gadget isn't set up (no device token, no Muse token set by
  * hand), or within MUSE_BLE_SETUP_WINDOW_US after the user turns Phone setup
  * on in Settings. Once set up, they're refused until Reset pairing (as setup
@@ -33,7 +34,8 @@
 
 #define MUSE_BLE_SETUP_WINDOW_US (10LL * 60 * 1000 * 1000)
 
-/* A command that changes the gadget's Wi-Fi or Muse account. */
+/* A command that changes the gadget's Wi-Fi, Muse account or TTS provider
+ * setup (credentials included). */
 bool muse_ble_gate_is_provisioning(const char *cmd);
 
 /* Whether cmd may run: set_up = a device token (or a hand-set Muse token) is

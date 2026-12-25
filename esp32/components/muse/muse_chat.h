@@ -187,6 +187,14 @@ muse_chat_fail_t muse_chat_turn_failure(void);
 bool muse_chat_incoming(void);
 /* A late reply or an options turn muse_chat_incoming() would take, left for it. Any task. */
 bool muse_chat_reply_waiting(void);
+#if CONFIG_MUSE_LOCAL_TEST
+/* Offline mock cloud reply (the local test harness, ux_mock): holds `text` as
+ * a completed assistant reply the voice task plays through the real reply
+ * chain (text -> TTS -> display), with no VM and no Wi-Fi. A local TTS
+ * provider (ux_tts_local) supplies the audio. False if a turn is running or
+ * out of memory. Any task; the voice task picks it up while idle. */
+bool muse_chat_mock_reply(const char *text);
+#endif
 
 /*
  * The page of reply text holding what's being said after `played` frames of
@@ -194,6 +202,12 @@ bool muse_chat_reply_waiting(void);
  * page. False until there's reply text to page.
  */
 bool muse_chat_turn_caption(size_t played, char *out, size_t cap);
+
+/* The current turn's whole reply text so far (its messages joined by a blank
+ * line), cut to cap-1 bytes on a character boundary. False until there's reply
+ * text. Voice task only. The replay subtitle (muse_replay.c) persists it; the
+ * review screen (muse_review.h) is a 175C/Watcher build's own copy. */
+bool muse_chat_reply_text(char *out, size_t cap);
 
 /* Approximate progress at the same playback cursor as captions, 0..1.
  * message receives the current message index, or -1 before playback. Values

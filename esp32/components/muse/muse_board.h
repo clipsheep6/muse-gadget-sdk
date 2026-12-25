@@ -278,6 +278,13 @@ typedef struct {
     esp_err_t (*motion_read)(muse_motion_sample_t *out);
 #endif
     esp_err_t (*read_power)(muse_power_t *out);
+    /* Wall-clock backup RTC (SPEC §7.2, P1-T11), unix_ms UTC. Read once at
+     * boot to restore the time across power cycles; written when the clock
+     * is set (phone or NTP, muse_clock.c). NULL: no RTC — the software clock
+     * keeps time until power-off (AIDOL). The 216's PCF85063 holds time only
+     * while its backup rail is alive. */
+    esp_err_t (*rtc_read)(int64_t *unix_ms);
+    esp_err_t (*rtc_write)(int64_t unix_ms);
     /* What "charged" is for Display > Sleep when charged
      * (muse_charged.h): MUSE_CHARGED_DONE where read_power fills charge_done
      * from the charger's done or termination status, MUSE_CHARGED_PERCENT
@@ -291,6 +298,13 @@ typedef struct {
     /* power_off works only on battery (USB power holds the board on, as
      * the ESP-Mosaico's PWR_SW latch): offered to a client only then. */
     bool power_off_battery_only;
+    /* The charger's enable (the battery charge limit, muse_charge_limit.h):
+     * false pauses charging, true hands back to the charger's own full
+     * charge. Only the enable changes; charge current, voltage and
+     * termination are never touched (216: AXP2101 REG18[1], read-modify-write
+     * with a readback). NULL: no software charge control, the setting is
+     * hidden (AIDOL's TP4057 charges on its own). */
+    esp_err_t (*charge_enable)(bool on);
     /* The power key is still held from the press that switched the board on
      * (the screen says "Let go", since the StopWatch's power chip
      * enters ROM download mode after a 4 s hold). May be NULL. */

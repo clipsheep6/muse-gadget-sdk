@@ -13,9 +13,13 @@
 #include "muse_pixel.h"
 #include "muse_avatar_pack.h"
 /* UI asks for a clip each visible home frame. Missing rigs keep the personal
- * frame; pet/speech feedback is applied to it by the UI, never another avatar. */
+ * frame; pet/speech feedback is applied to it by the UI, never another avatar.
+ * With MUSE_AVATAR_BUILTIN_MOTION the compiled-in potato pack plays for the
+ * Built-in source, and while My Muse has no personal still or pack to show. */
 void muse_avatar_motion_tick(const muse_pose_t *pose);
 const muse_avatar_image_t *muse_avatar_motion_acquire(void);
+/* Setup must never pin a personal or waking frame. Release as usual. */
+const muse_avatar_image_t *muse_avatar_motion_setup_idle(void);
 void muse_avatar_motion_bind(const uint8_t source[32],const uint8_t binding[32]);
 void muse_avatar_motion_enable(bool enabled);
 /* Avatar sync asks the clip worker to release the decoder, pack and scratch
