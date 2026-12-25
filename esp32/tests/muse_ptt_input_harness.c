@@ -125,6 +125,7 @@ void muse_ble_phone_setup(bool v) { muse_settings_set_ble_on(v); }
 int muse_settings_sleep_s(void) { return 120; }
 static bool sleep_when_charged = true;   /* Display > Sleep when charged: Always (true, the default) or Never */
 bool muse_settings_sleep_when_charged(void) { return sleep_when_charged; }
+uint8_t muse_settings_product_u8(const char *key, uint8_t def) { (void)key; return def; }   /* charge limit: defaults */
 void muse_ble_status(muse_ble_status_t *p) { memset(p,0,sizeof(*p)); }
 static muse_link_state_t link_state = MUSE_LINK_ONLINE;
 muse_link_state_t muse_link_state(void) { return link_state; }

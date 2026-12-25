@@ -67,7 +67,7 @@ class StopWatchPTT(unittest.TestCase):
             # source-string assertions: the same control flow as firmware runs.
             for source in MUSE.glob('*.h'):
                 shutil.copyfile(source, stage / source.name)
-            for name in ('muse_voice.c', 'muse_input.c', 'muse_settings.c'):
+            for name in ('muse_voice.c', 'muse_input.c', 'muse_settings.c', 'muse_charge_limit.c'):
                 shutil.copyfile(MUSE / name, stage / name)
             if board == 6:
                 (stage / 'boards').mkdir()   # the camera build's (CONFIG_MUSE_WATCHER_CAMERA)
@@ -134,6 +134,7 @@ class StopWatchPTT(unittest.TestCase):
                            str(source)]
                 if kind in ('voice', 'input'):
                     command.append(str(MUSE / 'muse_mic_ring.c'))   # the real ring state (input: the bench's >ring=)
+                    command.append(str(MUSE / 'muse_charge_limit.c'))   # the charge-limit state machine muse_input.c feeds
                 if kind == 'input':
                     command.append(str(MUSE / 'muse_charged.c'))   # what counts as charged
                 if board == 5:

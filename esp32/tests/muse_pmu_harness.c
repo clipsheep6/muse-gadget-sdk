@@ -45,6 +45,7 @@ static int s_read_order[16], s_read_n;   /* the registers read, in order (the fi
 static int s_fail_read = -1, s_fail_write = -1;
 static bool s_fail_after_write;   /* s_fail_write's write takes effect, then reports its error */
 static esp_err_t s_fail_err = ESP_ERR_TIMEOUT;   /* what a failed transfer returns */
+static int s_stuck_write = -1;   /* writes land on the bus but the register never changes */
 static esp_err_t s_add_err;
 
 esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus, const i2c_device_config_t *cfg,
@@ -65,10 +66,12 @@ esp_err_t i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *buf, s
     if (buf[0] == s_fail_write && !s_fail_after_write) {
         return s_fail_err;
     }
-    if (buf[0] >= 0x48 && buf[0] <= 0x4a) {
-        s_regs[buf[0]] &= (uint8_t)~buf[1];   /* the interrupt status registers: write 1 to clear */
-    } else {
-        s_regs[buf[0]] = buf[1];
+    if (buf[0] != s_stuck_write) {
+        if (buf[0] >= 0x48 && buf[0] <= 0x4a) {
+            s_regs[buf[0]] &= (uint8_t)~buf[1];   /* the interrupt status registers: write 1 to clear */
+        } else {
+            s_regs[buf[0]] = buf[1];
+        }
     }
     s_writes[buf[0]]++;
     return buf[0] == s_fail_write ? s_fail_err : ESP_OK;
@@ -260,6 +263,8 @@ static void no_pmu(void)
 {
     assert(muse_pmu_set_key_shutdown(false) == ESP_ERR_INVALID_STATE);
     assert(muse_pmu_set_key_shutdown(true) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_charge_enable(false) == ESP_ERR_INVALID_STATE);
+    assert(muse_pmu_charge_enable(true) == ESP_ERR_INVALID_STATE);
     assert(s_reads == 0 && total_writes() == 0);
     s_add_err = ESP_FAIL;
     assert(muse_pmu_init(&s_bus, true) == ESP_FAIL);
@@ -413,6 +418,75 @@ static void checked_key_read(void)
     assert(muse_pmu_poll_key_witnessed(&ev) == ESP_OK && ev == MUSE_PMU_KEY_PRESS && s_seen_up == 12);
 }
 
+/* The charge enable changes REG18[1] only: gauge (bit3), coin cell (bit2)
+ * and watchdog (bit0) keep whatever they read, and no charge parameter
+ * register (ICHG 0x62, ITERM 0x63, CV 0x64, timer 0x67) is ever written. */
+#define GAUGE_CTRL 0x18
+static void charge_enable_changes_only_bit1(void)
+{
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    for (int start = 0; start < 16; start++) {
+        memset(s_writes, 0, sizeof(s_writes));
+        s_regs[GAUGE_CTRL] = (uint8_t)start;
+        assert(muse_pmu_charge_enable(false) == ESP_OK);
+        assert(s_regs[GAUGE_CTRL] == (start & ~0x02));
+        assert(muse_pmu_charge_enable(true) == ESP_OK);
+        assert(s_regs[GAUGE_CTRL] == (start | 0x02));
+        assert(s_writes[GAUGE_CTRL] == 2 && total_writes() == 2);
+    }
+    /* Idempotent: enabling an enabled charger still verifies by readback. */
+    memset(s_writes, 0, sizeof(s_writes));
+    s_regs[GAUGE_CTRL] = 0x0A;
+    assert(muse_pmu_charge_enable(true) == ESP_OK);
+    assert(s_regs[GAUGE_CTRL] == 0x0A && s_writes[GAUGE_CTRL] == 1);
+}
+
+/* A failed read, a failed write, and a write the chip doesn't take (readback
+ * mismatch) are all returned; a failed read writes nothing. */
+static void charge_enable_errors(void)
+{
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    s_regs[GAUGE_CTRL] = 0x0A;
+    memset(s_writes, 0, sizeof(s_writes));
+    s_fail_read = GAUGE_CTRL;
+    assert(muse_pmu_charge_enable(false) == ESP_ERR_TIMEOUT);
+    assert(total_writes() == 0 && s_regs[GAUGE_CTRL] == 0x0A);
+    s_fail_read = -1;
+    s_fail_write = GAUGE_CTRL;
+    assert(muse_pmu_charge_enable(false) == ESP_ERR_TIMEOUT);
+    assert(s_regs[GAUGE_CTRL] == 0x0A);
+    s_fail_write = -1;
+    s_stuck_write = GAUGE_CTRL;   /* the write goes out but bit1 stays set */
+    assert(muse_pmu_charge_enable(false) == ESP_ERR_INVALID_RESPONSE);
+    assert(s_regs[GAUGE_CTRL] == 0x0A);
+    s_stuck_write = -1;
+    assert(muse_pmu_charge_enable(false) == ESP_OK && s_regs[GAUGE_CTRL] == 0x08);
+}
+
+/* Init logs REG18/62/63/64/67 without writing any charge parameter, and a
+ * watchdog left on by earlier firmware goes off (only bit0). */
+static void init_logs_charge_registers(void)
+{
+    s_regs[GAUGE_CTRL] = 0x0A;   /* gauge + charge on, watchdog off */
+    s_regs[0x62] = 0x0C;
+    s_regs[0x63] = 0x15;
+    s_regs[0x64] = 0x03;
+    s_regs[0x67] = 0x55;
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    assert(s_writes[0x62] == 0 && s_writes[0x63] == 0 && s_writes[0x64] == 0 && s_writes[0x67] == 0);
+    assert(s_regs[GAUGE_CTRL] == 0x0A && s_writes[GAUGE_CTRL] == 0);
+    /* Watchdog on (bit0), gauge off: the gauge goes on (battery_reading_on)
+     * and the watchdog off, everything else kept. */
+    s_regs[GAUGE_CTRL] = 0x07;
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    assert(s_regs[GAUGE_CTRL] == 0x0E);
+    assert(s_writes[0x62] == 0 && s_writes[0x63] == 0 && s_writes[0x64] == 0 && s_writes[0x67] == 0);
+    /* An unreadable REG18 doesn't fail init. */
+    s_fail_read = GAUGE_CTRL;
+    assert(muse_pmu_init(&s_bus, true) == ESP_OK);
+    s_fail_read = -1;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -427,6 +501,9 @@ int main(int argc, char **argv)
     case 7: gauged_reading(); break;
     case 8: checked_key_read(); break;
     case 9: latched_press_seen_up_at_the_read_before(); break;
+    case 10: charge_enable_changes_only_bit1(); break;
+    case 11: charge_enable_errors(); break;
+    case 12: init_logs_charge_registers(); break;
     default: return 2;
     }
     return 0;

@@ -61,6 +61,7 @@
 #include "muse_ble.h"
 #include "muse_board.h"
 #include "muse_charged.h"
+#include "muse_charge_limit.h"
 #include "muse_chat.h"
 #include "muse_options.h"
 #include "muse_console.h"
@@ -464,6 +465,12 @@ static const char *TAG = "muse_input";
 
 static QueueHandle_t s_queue;
 static bool (*s_console_hook)(const char *line);
+static unsigned (*s_edge_filter)(unsigned ev);
+
+void muse_input_set_edge_filter(unsigned (*filter)(unsigned ev))
+{
+    s_edge_filter = filter;
+}
 #if CONFIG_MUSE_MIRROR
 void muse_input_inject(unsigned events)
 {
@@ -1223,6 +1230,12 @@ static int64_t s_held_seen_us;
 static void power_observed(const muse_power_t *p, bool ok)
 {
     if (!ok) {
+        /* SPEC §7.1: a failed read shows unknown, not the last value. Only
+         * the display flag flips; the power policy (on-battery, sleep,
+         * shutdown) keeps the last reading. */
+        muse_power_t u = muse_state_power();
+        u.unknown = true;
+        muse_state_set_power(&u);
         muse_state_set_power_unknown();
         return;
     }
@@ -1256,6 +1269,7 @@ static void note_power(const muse_power_t *p, bool ok)
 }
 
 /* The power reading every POWER_MS (REST_POWER_MS while paused). */
+static void charge_limit_note(const muse_power_t *p, bool ok);
 static void power_sample(void)
 {
     muse_power_t p = { .battery_pct = -1 };
@@ -1267,6 +1281,9 @@ static void power_sample(void)
         (void)muse_battery_recheck(NULL);   /* the gauge's readings in a row are good ones */
     }
     note_power(&p, ok);
+    if (muse_board->charge_enable) {
+        charge_limit_note(&p, ok);
+    }
 }
 
 bool muse_input_charged_hold(void)
@@ -1276,6 +1293,58 @@ bool muse_input_charged_hold(void)
     }
     return muse_charged_holds(muse_board->charged, !muse_settings_sleep_when_charged(), muse_state_on_battery(),
                               &s_charged);
+}
+
+/* The battery charge limit (muse_charge_limit.h), from the same power
+ * readings: no new task, the 2 s / 10 s read cadence drives it. Only boards
+ * with a charger enable (muse_board_t.charge_enable) run it. */
+static muse_charge_limit_t s_charge_limit = MUSE_CHARGE_LIMIT_INIT;
+static atomic_bool s_charge_settings_dirty;   /* a settings write: re-read the power now */
+
+static int charge_limit_enable(bool on, void *user)
+{
+    (void)user;
+    return muse_board->charge_enable(on);
+}
+
+static void charge_limit_note(const muse_power_t *p, bool ok)
+{
+    uint8_t limit = muse_settings_product_u8("chg_limit", 90);
+    if (limit != 80 && limit != 85 && limit != 90 && limit != 100) {
+        limit = 90;   /* an invalid stored value reads as the default */
+    }
+    muse_charge_limit_settings_t s = { .protect = muse_settings_product_u8("chg_prot", 1) != 0, .limit = limit };
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    unsigned ev;
+    if (ok) {
+        muse_charge_limit_reading_t r = { .usb = p->usb, .battery_pct = p->battery_pct, .charge_done = p->charge_done };
+        ev = muse_charge_limit_note(&s_charge_limit, &s, &r, now_ms, charge_limit_enable, NULL);
+    } else {
+        ev = muse_charge_limit_unknown(&s_charge_limit, now_ms, charge_limit_enable, NULL);
+    }
+    if (ev & MUSE_CL_FAILSAFE) {
+        ESP_LOGW(TAG, "charge limit: fail-safe, charging re-enabled");
+    } else if (ev & MUSE_CL_STOPPED) {
+        ESP_LOGI(TAG, "charge limit: charging paused at %u%%", s.limit);
+    } else if (ev & MUSE_CL_RESUMED) {
+        ESP_LOGI(TAG, "charge limit: charging enabled");
+    }
+    if (ev & MUSE_CL_WRITE_FAILED) {
+        ESP_LOGW(TAG, "charge limit: charger enable write failed");
+    }
+}
+
+void muse_input_charge_settings_changed(void)
+{
+    atomic_store(&s_charge_settings_dirty, true);
+    if (s_input) {
+        xTaskNotifyGive(s_input);   /* out of wait_buttons(): the power re-read applies the change */
+    }
+}
+
+bool muse_input_charge_holding(void)
+{
+    return s_charge_limit.holding;
 }
 
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
@@ -2409,6 +2478,13 @@ static void input_task(void *arg)
                             (bench & MUSE_BTN_AUX_PRESS ? MUSE_BTN_AUX_RELEASE : 0);
             ev |= bench;
         }
+        /* Product key roles (muse_key_roles.c): classifies edges into semantic
+         * gestures and may consume or defer them before the built-in gestures
+         * below. Called every poll, with 0 too, so its gesture windows expire
+         * on time. NULL: the built-in behavior, unchanged. */
+        if (s_edge_filter) {
+            ev = s_edge_filter(ev);
+        }
         /* A user's key press or touch (the bench's too): link modes sleep ->
          * ready, a talk press active, before any filter below
          * takes the press for itself (a vibration test, the video view). */
@@ -2548,7 +2624,8 @@ static void input_task(void *arg)
 #endif
         }
 
-        if (now - powered >= pdMS_TO_TICKS(paused ? REST_POWER_MS : POWER_MS)) {
+        if (atomic_exchange(&s_charge_settings_dirty, false) ||
+            now - powered >= pdMS_TO_TICKS(paused ? REST_POWER_MS : POWER_MS)) {
             powered = now;
             if (muse_board->read_power) {
                 power_sample();

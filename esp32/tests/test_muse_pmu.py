@@ -100,6 +100,15 @@ class MusePmu(unittest.TestCase):
     def test_a_latched_press_was_seen_up_at_the_read_before(self):
         self.run_case(9)
 
+    def test_charge_enable_changes_only_bit1(self):
+        self.run_case(10)
+
+    def test_charge_enable_errors_are_returned(self):
+        self.run_case(11)
+
+    def test_init_logs_charge_registers_without_writing_them(self):
+        self.run_case(12)
+
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
 # edges, one queued per poll, and every muse_pmu_set_key_shutdown() call.

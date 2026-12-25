@@ -33,7 +33,15 @@ static const char *TAG = "muse_pmu";
 #define REG_PWRON_STATUS 0x20   /* what turned it on: bit0 PWRON key, bit2 VBUS insert (datasheet 6.13.2.17) */
 #define REG_PWROFF_STATUS 0x21  /* what turned it off: bit1 software, bit3 VSYS under voltage */
 #define REG_PWROFF_EN 0x22      /* bit1 = power off when PWR is held past the hold-off */
-#define REG_GAUGE_CTRL 0x18     /* bit3 = fuel gauge (REG_BAT_PERCENT) */
+#define REG_GAUGE_CTRL 0x18     /* bit3 = fuel gauge (REG_BAT_PERCENT), bit1 = cell charge enable, bit0 = watchdog */
+#define CHG_ENABLE (1u << 1)    /* REG18[1]: 0 stops the charger, 1 lets it charge (datasheet 6.7.2, 6.13.2.14) */
+#define CHG_WATCHDOG (1u << 0)  /* REG18[0]: a timeout resets the PMU; Muse never turns it on */
+/* Charge parameters, read for the boot log only: never written (REG64's
+ * 000 encodes 5.0 V, an overcharge trap for a 4.2 V cell). */
+#define REG_ICHG 0x62
+#define REG_ITERM 0x63
+#define REG_CHG_CV 0x64
+#define REG_CHG_TIMER 0x67
 #define REG_IRQ_LEVEL 0x27      /* bits[3:2] power-key hold-to-off time */
 #define REG_ADC_ENABLE 0x30     /* bit0 = battery voltage */
 #define REG_VBAT_H 0x34         /* bits[4:0]; 1 mV per count with REG_VBAT_L */
@@ -153,6 +161,24 @@ esp_err_t muse_pmu_init(i2c_master_bus_handle_t bus, bool key_irqs)
     }
 
     battery_reading_on();
+
+    /* Charge control and parameters, logged once (the charge-limit setting
+     * only ever touches REG18[1]; ICHG is eFuse-customized, so its default is
+     * whatever reads back). A watchdog left on by earlier firmware goes off:
+     * its timeout resets the PMU. */
+    uint8_t c18 = 0, ichg = 0, iterm = 0, cv = 0, timer = 0;
+    if (rd(REG_GAUGE_CTRL, &c18) == ESP_OK) {
+        rd(REG_ICHG, &ichg);
+        rd(REG_ITERM, &iterm);
+        rd(REG_CHG_CV, &cv);
+        rd(REG_CHG_TIMER, &timer);
+        ESP_LOGI(TAG, "charger: REG18 %02x (charge %s, gauge %s, wdt %s), ICHG %02x, ITERM %02x, CV %02x, timer %02x",
+                 c18, c18 & CHG_ENABLE ? "on" : "off", c18 & 0x08 ? "on" : "off", c18 & CHG_WATCHDOG ? "on" : "off",
+                 ichg, iterm, cv, timer);
+        if ((c18 & CHG_WATCHDOG) && wr(REG_GAUGE_CTRL, c18 & ~CHG_WATCHDOG) == ESP_OK) {
+            ESP_LOGW(TAG, "charger watchdog was on (left by earlier firmware): off");
+        }
+    }
 
     uint8_t common = 0, en = 0, off = 0;
     rd(REG_COMMON_CFG, &common);
@@ -455,5 +481,20 @@ esp_err_t muse_pmu_power_off_if_battery_below(int pct)
     }
     ESP_RETURN_ON_FALSE(wr(REG_COMMON_CFG, (cfg & ~CFG_COMMANDS) | CFG_POWER_OFF) == ESP_OK, ESP_FAIL, TAG,
                         "power-off command");
+    return ESP_OK;
+}
+
+esp_err_t muse_pmu_charge_enable(bool on)
+{
+    uint8_t v;
+    ESP_RETURN_ON_FALSE(s_dev, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    ESP_RETURN_ON_ERROR(rd(REG_GAUGE_CTRL, &v), TAG, "read chg ctrl");
+    /* Only bit1: bit3 (fuel gauge), bit2 (coin cell) and bit0 (watchdog)
+     * keep what they read. No charge parameter is touched. */
+    uint8_t want = on ? (v | CHG_ENABLE) : (v & ~CHG_ENABLE);
+    ESP_RETURN_ON_ERROR(wr(REG_GAUGE_CTRL, want), TAG, "write chg ctrl");
+    uint8_t back;
+    ESP_RETURN_ON_ERROR(rd(REG_GAUGE_CTRL, &back), TAG, "read back chg ctrl");
+    ESP_RETURN_ON_FALSE(back == want, ESP_ERR_INVALID_RESPONSE, TAG, "chg ctrl readback %02x != %02x", back, want);
     return ESP_OK;
 }

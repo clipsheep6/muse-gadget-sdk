@@ -284,6 +284,7 @@ static muse_board_t voice_board;   /* no motor */
 const muse_board_t *muse_board = &voice_board;
 static int volume_pct = 20;
 int muse_settings_volume(void) { return volume_pct; }
+uint8_t muse_settings_product_u8(const char *key, uint8_t def) { (void)key; return def; }   /* charge limit: defaults */
 int muse_settings_mic_gain(void) { return 30; }
 int muse_audio_mic_gain(void) { return muse_settings_mic_gain(); }
 static bool wifi_only;   /* 223: Wi-Fi back, Muse (the session) not in reach yet */
