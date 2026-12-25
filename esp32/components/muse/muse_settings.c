@@ -90,6 +90,10 @@ static int s_brightness_min = 10;   /* muse_settings_set_brightness_min */
 #else
 #define BRIGHTNESS_MIN 10
 #endif
+/* The factory brightness a unit that never chose one uses (muse_settings_set_brightness_default,
+ * before init); NVS "bright" overrides it once the person adjusts. The 216 product default is 70
+ * (SPEC §6.2, AMOLED burn-in), set by the display FSM's startup registration. */
+static int s_brightness_default = 100;
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
 #if CONFIG_MUSE_MOTION_GESTURES
@@ -111,6 +115,7 @@ static muse_setting_cb_t s_listener;
 static int s_text_default = MUSE_TEXT_SMALL;
 #if CONFIG_MUSE_AVATAR_SYNC
 static atomic_uint s_avatar_source;
+static atomic_bool s_avatar_chosen;   /* a stored source choice; none: auto-selection may pick */
 #endif
 static muse_setting_cb_t s_observer;   /* a second listener: the musegadgets client's reports */
 static void (*s_token_observer)(bool stored);   /* the hand-set token was stored (true) or cleared */
@@ -262,7 +267,7 @@ esp_err_t muse_settings_init(void)
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
     b = MUSE_AVATAR_BUILTIN;
-    load_u8("avatar_src_v1", &b);
+    atomic_store(&s_avatar_chosen, nvs_get_u8(s_nvs, "avatar_src_v1", &b) == ESP_OK);
     atomic_store(&s_avatar_source, b == MUSE_AVATAR_PERSONAL ? b : MUSE_AVATAR_BUILTIN);
 #endif
     load_u8("volume", &s.volume);
@@ -275,6 +280,7 @@ esp_err_t muse_settings_init(void)
         atomic_store(&s_voice_notes, b != 0);
     }
 #endif
+    s.brightness = (uint8_t)clampi(s_brightness_default, BRIGHTNESS_MIN, 100);
     load_u8("bright", &s.brightness);
     nvs_get_u16(s_nvs, "sleep_s", &s.sleep_s);
     if (nvs_get_u8(s_nvs, "sleep_chg", &b) == ESP_OK) {
@@ -329,6 +335,19 @@ esp_err_t muse_settings_init(void)
     return ESP_OK;
 }
 
+/* Product keys (muse_settings.h): same namespace, same load/save paths. */
+uint8_t muse_settings_product_u8(const char *key, uint8_t def)
+{
+    uint8_t v = def;
+    load_u8(key, &v);
+    return v;
+}
+
+void muse_settings_set_product_u8(const char *key, uint8_t v)
+{
+    save_u8(key, v);
+}
+
 void muse_settings_set_listener(muse_setting_cb_t cb)
 {
     s_listener = cb;
@@ -373,6 +392,10 @@ muse_avatar_source_t muse_settings_avatar_source(void) {
     return (muse_avatar_source_t)atomic_load(&s_avatar_source);
 }
 
+bool muse_settings_avatar_source_chosen(void) {
+    return atomic_load(&s_avatar_chosen);
+}
+
 esp_err_t muse_settings_set_avatar_source(muse_avatar_source_t source) {
     if (source != MUSE_AVATAR_BUILTIN && source != MUSE_AVATAR_PERSONAL) return ESP_ERR_INVALID_ARG;
     esp_err_t err = ESP_OK;
@@ -387,6 +410,7 @@ esp_err_t muse_settings_set_avatar_source(muse_avatar_source_t source) {
                 nvs_set_u8(s_nvs, "avatar_src_v1", (uint8_t)atomic_load(&s_avatar_source));
             }
         }
+        if (err == ESP_OK) atomic_store(&s_avatar_chosen, true);
     });
     if (err == ESP_OK) notify(MUSE_SETTING_AVATAR);
     return err;
@@ -809,6 +833,11 @@ void muse_settings_set_brightness_min(int pct)
 
 int muse_settings_brightness_min(void) { return s_brightness_min; }
 #endif
+
+void muse_settings_set_brightness_default(int pct)
+{
+    s_brightness_default = clampi(pct, 1, 100);
+}
 
 void muse_settings_set_brightness(int pct)
 {
