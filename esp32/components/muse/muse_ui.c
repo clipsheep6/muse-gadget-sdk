@@ -6647,7 +6647,10 @@ static void frame_tick_body(void)
         s_avatar_happy_seq=happy_seq;
         s_avatar_last_happy=pose.happy;
         float age=now-s_avatar_reaction_start,bounce=0;
-        if(age>=0 && age<0.85f)bounce=fabsf(sinf(age*7.3919827f))*(1.0f-age/0.85f);
+        /* The press squash (bounce) was an added reaction that read as an ugly
+         * deform on the still avatar; removed. Idle breath / speaking level keep
+         * their subtle natural motion. */
+        (void)age;
         int voice=pose.mode==MUSE_MODE_SPEAKING?(int)(pose.level*15):0;
         muse_avatar_filter_t filter=MUSE_AVATAR_BILINEAR;
         bool video_frame=false;

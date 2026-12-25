@@ -167,7 +167,10 @@ CONFIG_MUSE_AVATAR_BUILTIN_MOTION=y
 # the app image (saves ~254 KB of the 4 MiB OTA slot) and read it from LittleFS.
 # The embedded crisp still stays as the unconditional fallback.
 CONFIG_MUSE_AVATAR_FILE_MOTION=y
-CONFIG_MUSE_AVATAR_AUTO_PERSONAL=y
+# Parity with AIDOL: keep the built-in dynamic face by default after pairing;
+# the account still is opt-in via Settings (auto-switching to a motionless
+# account still read as a dead face and diverged from AIDOL).
+# CONFIG_MUSE_AVATAR_AUTO_PERSONAL is not set
 
 # Chinese UI (P1 UI foundation): the runtime English/Chinese switch (Language
 # in System settings) with the fixed-UI Noto Sans SC subsets at 20/28 px. The
