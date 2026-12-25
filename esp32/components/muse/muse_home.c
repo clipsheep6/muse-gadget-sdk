@@ -706,7 +706,12 @@ static void build_slider(void)
     /* Who changed it, when that wasn't the gadget ("Set by phone"),
      * under the level; the card grows by its line while it shows. */
     s_slider_by = lv_label_create(card);
-    lv_obj_set_style_text_font(s_slider_by, &lv_font_montserrat_14, 0);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+#define HOME_SLIDER_FONT (&lv_font_montserrat_16)
+#else
+#define HOME_SLIDER_FONT (&lv_font_montserrat_14)
+#endif
+    lv_obj_set_style_text_font(s_slider_by, HOME_SLIDER_FONT, 0);
     lv_obj_set_style_text_color(s_slider_by, lv_color_hex(COLOR_DIM), 0);
     lv_label_set_text(s_slider_by, "");
     lv_obj_align(s_slider_by, LV_ALIGN_TOP_MID, 0,
@@ -742,7 +747,7 @@ static void slider_open_by(const char *by)
     if (by) {
         lv_label_set_text(s_slider_by, by);
         lv_obj_remove_flag(s_slider_by, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_height(s_slider_card, base_h + lv_font_get_line_height(&lv_font_montserrat_14) + 4);
+        lv_obj_set_height(s_slider_card, base_h + lv_font_get_line_height(HOME_SLIDER_FONT) + 4);
     } else {
         lv_obj_add_flag(s_slider_by, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_height(s_slider_card, base_h);

@@ -83,7 +83,11 @@ static const muse_type_t BUILTIN_LARGE = { BUILTIN_TIME, &lv_font_montserrat_28,
                                            &lv_font_montserrat_28, BUILTIN_TIME };
 static const muse_type_t BUILTIN_SMALL = { BUILTIN_TIME, &lv_font_montserrat_20, &lv_font_montserrat_16,
                                            &lv_font_montserrat_20, &lv_font_montserrat_16,
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+                                           &lv_font_montserrat_16, &lv_font_montserrat_16,
+#else
                                            &lv_font_montserrat_16, &lv_font_montserrat_14,
+#endif
                                            &lv_font_montserrat_20, &lv_font_montserrat_28 };
 #endif
 

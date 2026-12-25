@@ -386,13 +386,9 @@ static lv_obj_t *s_text_back;
 
 /* ---------- building blocks ---------- */
 
-/* Screen text in Brazilian Portuguese (muse_lang.c); the other languages
- * keep these pages in English. */
-#if CONFIG_MUSE_UI_LANG_PT_BR
-#define T(en) muse_lang_menu(en)
-#else
+/* These baseline pages stay English; the product settings
+ * (muse_settings_product.c) carry the runtime English/Chinese switch. */
 #define T(en) (en)
-#endif
 
 /* Network and phone names can have characters the fonts lack (muse_text.h). */
 #define SHOWN_MAX 96
@@ -406,16 +402,14 @@ static bool wide_layout(void)
 
 static const lv_font_t *settings_font(const lv_font_t *font)
 {
-#if CONFIG_MUSE_UI_LANG_PT_BR
-    /* unscii has no accented letters: Montserrat 16 with the Portuguese ones. */
-    if (font == &lv_font_unscii_16) {
-        font = &lv_font_montserrat_16;
-    }
-#endif
     if (!wide_layout()) {
         return muse_lang_montserrat(font);
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    if (font == &lv_font_montserrat_16) {
+#else
     if (font == &lv_font_unscii_16 || font == &lv_font_montserrat_16) {
+#endif
         return muse_lang_montserrat(&lv_font_montserrat_20);
     }
     if (font == &lv_font_montserrat_20) {
@@ -427,11 +421,6 @@ static const lv_font_t *settings_font(const lv_font_t *font)
 /* A label's font with the screen language's letters, at the size given. */
 static const lv_font_t *lang_font(const lv_font_t *font)
 {
-#if CONFIG_MUSE_UI_LANG_PT_BR
-    if (font == &lv_font_unscii_16) {
-        font = &lv_font_montserrat_16;   /* unscii has no accented letters */
-    }
-#endif
     return muse_lang_montserrat(font);
 }
 
@@ -2015,7 +2004,7 @@ static void tick_muse(void)
     muse_chat_status(&h);
     char buf[96];
     if (h.detail[0]) {
-        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_chat_state_name(h.state)), h.detail);
+        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_chat_state_name(h.state)), muse_lang_message(h.detail));
     } else {
         strlcpy(buf, muse_chat_state_name(h.state), sizeof(buf));
     }

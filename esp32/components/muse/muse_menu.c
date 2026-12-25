@@ -59,7 +59,9 @@ static const char *TAG = "muse_menu";
 #define COLOR_DANGER 0xff5c5c
 
 /* 128 px screens want a smaller face than the 14 px every board has. */
-#if LV_FONT_MONTSERRAT_12
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+#define FONT_COMPACT (&lv_font_montserrat_16)
+#elif LV_FONT_MONTSERRAT_12
 #define FONT_COMPACT (&lv_font_montserrat_12)
 #else
 #define FONT_COMPACT (&lv_font_montserrat_14)
@@ -763,7 +765,11 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
 {
     bool small = h < 200 || w < 200;
     const lv_font_t *font = muse_lang_montserrat(small ? FONT_COMPACT : &lv_font_montserrat_20);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    const lv_font_t *fine = muse_lang_montserrat(FONT_COMPACT);
+#else
     const lv_font_t *fine = small ? &lv_font_unscii_8 : &lv_font_unscii_16;
+#endif
     s_fine = fine;
     int pad = small ? 2 : 8;
     /* The title's font is the caption font for accented letters (set_text). */
