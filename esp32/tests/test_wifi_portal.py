@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import sys
@@ -93,6 +94,48 @@ class PortalTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), b"phone page")
 
+    def test_recv_bounds(self):
+        self.start()
+        # A stalled connection (a preconnected browser socket that never asks):
+        # closed on the read timeout, not held forever.
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=6) as sock:
+            sock.settimeout(6)
+            began = time.monotonic()
+            self.assertEqual(sock.recv(1), b"")
+            self.assertLess(time.monotonic() - began, 3)
+        # A request dribbled a byte at a time, each within the read timeout but
+        # the whole past the total deadline: still closed, bounded in time.
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=8) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(8)
+            began = time.monotonic()
+            request = f"GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode()
+            try:
+                for byte in request:
+                    if select.select([sock], [], [], 0)[0]:
+                        break
+                    sock.sendall(bytes([byte]))
+                    time.sleep(0.3)
+            except OSError:
+                pass
+            self.assertEqual(sock.recv(1), b"")
+            elapsed = time.monotonic() - began
+            self.assertGreaterEqual(elapsed, 3.5)
+            self.assertLess(elapsed, 6)
+        # An oversized header: rejected, and the server still serves the next request.
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=6) as sock:
+            sock.settimeout(6)
+            try:
+                sock.sendall(b"GET / HTTP/1.1\r\nX-Pad: " + b"a" * 4096)
+            except OSError:
+                pass
+            try:
+                reply = sock.recv(64)
+            except ConnectionResetError:
+                reply = b""   # closed with our unread bytes still in its buffer
+            self.assertTrue(reply == b"" or reply.startswith(b"HTTP/1.1 400"), reply)
+        self.assertEqual(self.http("/", 200), b"phone page")
+
     def test_join_before_save(self):
         folder = self.exe.parent
         app = (SRC / "app.c").read_text()
@@ -176,6 +219,20 @@ class PortalTest(unittest.TestCase):
                         "-I", folder, "-I", SRC, "-I", muse,
                         HERE / "portal_timer_fixture.c", "-o", folder / "timer"], check=True)
         subprocess.run([folder / "timer"], check=True, timeout=5)
+
+    def test_hotspot_close_restores_runtime_power_save(self):
+        folder = self.exe.parent
+        link = (SRC.parent / "components/muse" / "muse_link.c").read_text()
+        (folder / "power_under_test.c").write_text("\n".join([
+            link[link.index("static muse_wifi_power_t s_power_level"):link.index("/* What the level")],
+            function_source(link, "static wifi_ps_type_t power_ps("),
+            function_source(link, "void muse_wifi_power("),
+            function_source(link, "void muse_wifi_keep_awake("),
+        ]))
+        subprocess.run([*CC, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                        *sanitizer_flags("-fno-sanitize-recover=all"),
+                        "-I", folder, HERE / "portal_power_fixture.c", "-o", folder / "power"], check=True)
+        subprocess.run([folder / "power"], check=True, timeout=5)
 
     def test_bad_submissions(self):
         self.start()

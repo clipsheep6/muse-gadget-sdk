@@ -69,6 +69,7 @@ int main(void) {
     heard = WIFI_KNOWN_AUTH_OWE;
     assert(app_portal_try_wifi("Test", "", 20000) == PORTAL_SAVED);
     assert(elapsed_ms == 12000 && muse_state_asleep());
+    assert(!muse_portal_cancelled());   // asleep mid-join is not a cancel (#886)
     view.state = PORTAL_CONFIRM;
     assert(muse_portal_cancelled());
     assert(attempted == WIFI_KNOWN_AUTH_OWE && writes == 2 && !s_muse_napping && trial_ended);
