@@ -18,9 +18,10 @@
  * Waveshare ESP32-S3-Touch-AMOLED-2.16: 480x480 CO5300 AMOLED with CST9220
  * touch, ES8311 speaker + ES7210 dual mic, AXP2101 PMU, PCF85063 RTC.
  * KEY3 (GPIO18, active low, board pull-up) is talk; BOOT (GPIO0) is aux.
- * PWR reaches only the PMU, so its key edges are latched over I2C and mapped
- * to talk as well. Schematic-checked: the PMU IRQ line is not wired to the
- * ESP32 (I2C polling still works), DCDC1=VCC3V3, ALDO1=A3V3 (codecs).
+ * PWR reaches only the PMU, so its key edges are latched over I2C and
+ * reported as POWER (exit talk, never talk: PRD §5.2). Schematic-checked:
+ * the PMU IRQ line is not wired to the ESP32 (I2C polling still works),
+ * DCDC1=VCC3V3, ALDO1=A3V3 (codecs).
  */
 
 #include "esp_err.h" /* this BSP's display.h uses esp_err_t without including it */
@@ -30,21 +31,35 @@
 #include "bsp/touch.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "muse_audio.h"
+#include "muse_audio_dma.h"
 #include "muse_board.h"
 #include "muse_lcd_bands.h"
 #include "muse_lcd_touch_read.h"
+#include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
 #include "muse_lvgl_hold.h"
+#include "pcf85063.h"
+#if CONFIG_MUSE_216_AEC_FRONTEND
+#include "s3_216_afe.h"
+#endif
 
 static const char *TAG = "board";
 
 #define DRAW_BUF_LINES 118 /* four bands to the screen (muse_lcd_bands.h) */
+/* Two internal DMA band buffers (muse_lcd_bands.c), 8 rows each (7.5 KiB,
+ * 15 KiB total). Restored from the temporary 4-row workaround once
+ * CONFIG_MUSE_STACKS_IN_PSRAM moved ~34 KiB of app task stacks to PSRAM
+ * (216 overlay, 2026-12-21), leaving internal DMA for the bands plus the
+ * audio path; the audio_init dma_fits guards refuse gracefully if it ever
+ * runs short again. */
 #define LCD_CHUNK_BYTES (BSP_LCD_H_RES * 8 * 2)
 
 #define KEY_GPIO GPIO_NUM_18 /* KEY3, active low with the board's pull-up */
@@ -54,9 +69,21 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_touch_handle_t s_tp;
 static muse_gpio_button_t s_key, s_boot;
 
+/* The AXP2101 records USB vs PWR wake. Reuse the BSP bus during normal init. */
+static esp_err_t early_power(muse_cd_reading_t *out)
+{
+    ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
+    return muse_pmu_early(bsp_i2c_get_handle(), out);
+}
+
 static esp_err_t init(void)
 {
     ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
+    /* RTC on the shared bus (SPEC §7.2): a failure leaves the software clock;
+     * tried before the PMU, whose own failure returns early below. */
+    if (pcf85063_init(bsp_i2c_get_handle()) != ESP_OK) {
+        ESP_LOGW(TAG, "RTC unavailable: time kept in software only");
+    }
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_key, KEY_GPIO), TAG, "key button");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_boot, GPIO_NUM_0), TAG, "boot button");
 
@@ -68,8 +95,8 @@ static esp_err_t init(void)
         return ESP_OK;
     }
     (void)muse_pmu_poll_key();
-    /* PWR talks: the 10 s hold-off back on, whatever a reset in a held talk
-     * left (a 16 s shutdown cleared then stays off, the datasheet default). */
+    /* Key shutdown back on, whatever a reset in a held PWR press left (a 16 s
+     * shutdown cleared then stays off, the datasheet default). */
     (void)muse_pmu_set_key_shutdown(true);   /* logs if it can't */
 
     /* Only DCDC1 (VCC3V3) and ALDO1 (A3V3, for the codecs) feed anything; the
@@ -199,10 +226,63 @@ static void display_pause(bool pause)
     }
 }
 
+/* The BSP audio path's DMA budget (muse_audio_dma.h). bsp_audio_init() aborts
+ * on a failed I2S allocation (CONFIG_BSP_ERROR_CHECK: ESP_ERROR_CHECK) and its
+ * err: unwind leaves the channel handles dangling, so the next call asserts on
+ * a NULL data interface — guard before calling it. Its channels init mono
+ * (2 B/frame) at ESP-IDF's default 6x240, then muse_audio opens them stereo
+ * (4 B/frame): both allocations must fit, summed (the old buffers aren't
+ * counted as freed, muse_audio_dma.h). */
+static bool bsp_dma_fits(void)
+{
+    const muse_audio_dma_t init = muse_audio_dma_budget(0, 0, 2, 2);
+    const muse_audio_dma_t open = muse_audio_dma_budget(0, 0, 4, 2);
+    const size_t free = heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    return muse_audio_dma_fits(&open, free, largest) && free >= init.need + open.need;
+}
+
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
 {
+#if !CONFIG_MUSE_LOCAL_TEST
+    /* Provisioning needs no voice, and the I2S + AEC path holds ~28 KiB of
+     * internal DMA the avatar decoder needs (MOTION_SRAM_MIN). Refuse with
+     * NO_MEM: muse_audio_init carries on with voice off, and ensure_open
+     * retries this init on the first voice read or write after pairing.
+     * The bench build keeps boot audio for its self-test and calibration. */
+    if (muse_link_state() <= MUSE_LINK_CONFIRM) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            ESP_LOGI(TAG, "audio deferred: provisioning keeps internal DMA for the avatar");
+        }
+        return ESP_ERR_NO_MEM;
+    }
+#endif
+    muse_audio_dma_probe("audio init");
+#if CONFIG_MUSE_216_AEC_FRONTEND
+    /* L1 front-end (P1-T15): the board owns the ES7210 TDM mic path + FD AFE
+     * and returns echo-cancelled mono through mic_read. audio_init returns
+     * the speaker only (mic codec NULL); mic_init/mic_power stay NULL
+     * (muse_board.h:219-231). A failed init falls back to the BSP path. */
+    if (s3_216_afe_init(spk) == ESP_OK) {
+        *mic = NULL;
+        muse_audio_dma_probe("audio up (L1 AFE)");
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "L1 AEC front-end unavailable; BSP dual-mic path (half duplex)");
+#endif
+    /* Neither path's DMA fits: return ESP_FAIL so muse_voice_start sets
+     * MUSE_MODE_ERROR ("Audio didn't start") instead of the BSP aborting. */
+    if (!bsp_dma_fits()) {
+        ESP_LOGE(TAG, "audio unavailable: BSP DMA budget doesn't fit; voice stays off");
+        return ESP_FAIL;
+    }
     *spk = bsp_audio_codec_speaker_init();
     *mic = bsp_audio_codec_microphone_init();
+    if (*spk && *mic) {
+        muse_audio_dma_probe("audio up (BSP)");
+    }
     return *spk && *mic ? ESP_OK : ESP_FAIL;
 }
 
@@ -214,69 +294,38 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
     esp_codec_dev_set_in_gain(mic, db == 33 ? 34.5f : (float)db);
 }
 
-/* KEY3 and PWR both talk. A poll reports one talk press, counted from its own key's evidence: in a poll that reads a
- * PWR press, a KEY3 press waits for the next poll and comes then, from KEY3's own last read up. A press of either takes
- * the turn (one held is let go first), and the turn ends at its holder's release: the other key's, still held, ends
- * nothing. A PWR click takes the turn and lets it go at the next poll. */
+/* KEY3 and PWR: KEY3 alone talks. PWR is the power key only (PRD §5.2): its
+ * latched edges go to the product key roles as POWER (exit talk), never into
+ * talk. The PMU latch is still polled for the shutdown interlock — a hold can
+ * outlast the PMU's hold-off, so while PWR is held the PMU must not power off.
+ * A click (both edges in one read, or a press and release between polls) is
+ * reported as POWER press + release in one poll. */
 static unsigned poll_buttons(void)
 {
-    enum { TURN_NONE, TURN_KEY3, TURN_PWR, TURN_CLICK };
     static unsigned tick;
-    static bool key_held, pwr_held, key_due;
-    static int owner;   /* who holds the turn (TURN_CLICK: PWR's click, let go at this poll) */
-    bool pwr_press = false, pwr_click = false;
-    /* PWR only reaches the PMU, as on the 1.75. Read first: its press has evidence only from this read. */
+    static bool pwr_held;
+    unsigned edges = 0;
+    /* PWR only reaches the PMU, as on the 1.75. */
     if (muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
         unsigned pmu = muse_pmu_poll_key();
-        pwr_press = pmu & MUSE_PMU_KEY_PRESS;
-        muse_input_press_seen_for(pwr_press ? MUSE_BTN_TALK_PRESS : 0);
         if ((pmu & (MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE)) == (MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE)) {
-            /* Both edges in one read: a whole press since the last (a click between PMU reads, or while
-             * wait_buttons slept on KEY3 and BOOT); or, held at the last read, its release, a new press and that
-             * one's release too (a new press still down comes at the next read: muse_pmu_poll_key). Either way PWR
-             * counts as up after it, a click: a
-             * press and its release, a tap, as a quick KEY3 tap is. Held at the last read, its turn ends and the new
-             * press takes the turn and lets it go at the next poll, so a turn never stays open with PWR up (one
-             * still held talks again at its next press). */
-            pwr_click = true;
+            /* Both edges in one read: a whole press since the last (a click
+             * between PMU reads, or while wait_buttons slept on KEY3/BOOT). */
+            edges |= MUSE_BTN_POWER_PRESS | MUSE_BTN_POWER_RELEASE;
             pwr_held = false;
-        } else if (pwr_press) {
+        } else if (pmu & MUSE_PMU_KEY_PRESS) {
+            edges |= MUSE_BTN_POWER_PRESS;
             pwr_held = true;
         } else if (pmu & MUSE_PMU_KEY_RELEASE) {
+            edges |= MUSE_BTN_POWER_RELEASE;
             pwr_held = false;
         }
-        /* A talk can outlast the PMU's hold-off: held, PWR mustn't power off. */
+        /* Held, PWR mustn't power off (the interlock the talk mapping had). */
         if (pmu & (MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE))
             (void)muse_pmu_set_key_shutdown(!pwr_held);   /* logs if it can't */
     }
-    unsigned key = muse_gpio_button_poll(&s_key);
-    if (key & MUSE_BTN_TALK_RELEASE) {
-        key_held = key_due = false;
-    } else if (key & MUSE_BTN_TALK_PRESS) {
-        key_due = true;
-    }
-    bool key_press = key_due && !pwr_press;
-    if (key_press && !(key & MUSE_BTN_TALK_PRESS)) {
-        muse_input_press_seen_up(s_key.up_seq);   /* a press a PWR press held back: up at its own last read up */
-    }
-    muse_input_press_seen_for(key_press ? MUSE_BTN_TALK_PRESS : 0);   /* or no one's: a press held back */
-    if (key_press) {
-        key_held = true;
-        key_due = false;
-    }
-    unsigned edges = muse_input_press_seen_for(muse_gpio_button_poll(&s_boot) << 2); /* BOOT is aux */
-    /* A press of one while the other holds talk hands talk to it: the held press is let go first, in this poll, so
-     * the new press counts from its own key's evidence and a hold never hides it. */
-    int from = pwr_press ? (pwr_click ? TURN_CLICK : TURN_PWR) : key_press ? TURN_KEY3 : TURN_NONE;
-    if (from == TURN_CLICK && owner == TURN_NONE) {
-        edges |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;   /* PWR's click, with nothing held: a tap */
-    } else if (from != TURN_NONE) {
-        edges |= owner != TURN_NONE ? MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS : MUSE_BTN_TALK_PRESS;
-        owner = from;
-    } else if (owner == TURN_CLICK || (owner == TURN_KEY3 && !key_held) || (owner == TURN_PWR && !pwr_held)) {
-        edges |= MUSE_BTN_TALK_RELEASE;
-        owner = TURN_NONE;
-    }
+    edges |= muse_input_press_seen_for(muse_gpio_button_poll(&s_key));   /* KEY3 is talk */
+    edges |= muse_input_press_seen_for(muse_gpio_button_poll(&s_boot) << 2); /* BOOT is aux */
     return edges;
 }
 
@@ -303,6 +352,9 @@ static const muse_board_t s_board = {
     .name = "Waveshare ESP32-S3-Touch-AMOLED-2.16",
     .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = BSP_LCD_H_RES, .height = BSP_LCD_V_RES, .round = false, .touch = true, .diagonal_in = 2.16f,
+    /* Rounded-square glass; the BSP documents no corner radius, so a
+     * conservative 40 px keeps UI text clear of the corners (待标定). */
+    .corner_px = 40,
     .talk_button = "key", .aux_button = "boot",
     /* The buttons are on the top edge: BOOT, PWR, KEY3 from the left, seen from
      * the front. Icons sit between the edge and the ring, under KEY3 and BOOT. */
@@ -318,13 +370,29 @@ static const muse_board_t s_board = {
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
     .audio_init = audio_init,
+#if CONFIG_MUSE_216_AEC_FRONTEND
+    /* The front-end owns the mic path: echo-cancelled mono via mic_read, and
+     * echo_cancelled lets the shared voice loop open full duplex / barge-in.
+     * mic_init/mic_power stay NULL (a board with a speaker, muse_board.h). */
+    .mic_read = s3_216_afe_mic_read,
+    .echo_cancelled = s3_216_afe_echo_cancelled,
+    .i2s_dma_desc = S3_216_AFE_DMA_DESC,   /* the TX channel as s3_216_afe_init makes it */
+    .i2s_dma_frames = S3_216_AFE_DMA_FRAMES,
+    .i2s_ready_at_init = true,
+#endif
     .mic_slot = -1,
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,
     .wait_buttons = wait_buttons,
     .read_power = muse_pmu_read_power,
+    .rtc_read = pcf85063_read_time,
+    .rtc_write = pcf85063_write_time,
     .charged = MUSE_CHARGED_DONE,   /* the AXP2101's charge-done state */
     .power_off = muse_pmu_power_off,
+    .charge_enable = muse_pmu_charge_enable,   /* the AXP2101's REG18[1], verified by readback */
+    .battery_shutdown_mv = 3300,   /* USB cold start resumes at 3600 mV. */
+    .early_power = early_power,
+    .early_power_off = muse_pmu_power_off,
     .safe_key = safe_key,
 };
 

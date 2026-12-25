@@ -744,24 +744,25 @@ int main(void) {
     s_key.next = MUSE_BTN_TALK_RELEASE;
     assert(poll_pmu(0) == MUSE_BTN_TALK_RELEASE);
     assert(calls == 0);
-    /* PWR does. */
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS);
+    /* PWR is the power key only (PRD §5.2): POWER edges, never talk; the
+     * shutdown interlock stays — held, the PMU must not power off. */
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_POWER_PRESS);
     assert(calls == 1 && !shutdown_on);
     for (int i = 0; i < 750; i++) assert(poll_pmu(0) == 0);
-    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE);
+    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_POWER_RELEASE);
     assert(calls == 2 && shutdown_on);
     /* A whole press inside one read (a click between reads) is a tap: its press and its release, PWR up after it. */
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == (MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE));
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS | MUSE_PMU_KEY_RELEASE) == (MUSE_BTN_POWER_PRESS | MUSE_BTN_POWER_RELEASE));
     assert(calls == 3 && shutdown_on);
     assert(poll_pmu(0) == 0);
-    /* KEY3 held through a PWR press: PWR's press hands talk to it (KEY3's let go first, PWR's press its own), and
-     * PWR's release ends it; KEY3's, after, ends nothing. */
+    /* KEY3 held through a PWR press: PWR never takes talk — KEY3 keeps it,
+     * PWR's edges are its own, and KEY3's own let go ends talk. */
     s_key.next = MUSE_BTN_TALK_PRESS;
     assert(poll_pmu(0) == MUSE_BTN_TALK_PRESS);
-    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == (MUSE_BTN_TALK_RELEASE | MUSE_BTN_TALK_PRESS) && calls == 4 && !shutdown_on);
-    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_TALK_RELEASE && calls == 5 && shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_POWER_PRESS && calls == 4 && !shutdown_on);
+    assert(poll_pmu(MUSE_PMU_KEY_RELEASE) == MUSE_BTN_POWER_RELEASE && calls == 5 && shutdown_on);
     s_key.next = MUSE_BTN_TALK_RELEASE;
-    assert(poll_pmu(0) == 0 && calls == 5);
+    assert(poll_pmu(0) == MUSE_BTN_TALK_RELEASE && calls == 5);
     /* BOOT is aux. */
     s_boot.next = MUSE_BTN_TALK_PRESS;
     assert(poll_pmu(0) == MUSE_BTN_AUX_PRESS && calls == 5);
