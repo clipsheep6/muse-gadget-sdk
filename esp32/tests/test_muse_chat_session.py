@@ -51,6 +51,11 @@ class ChatSession(unittest.TestCase):
         # The muse_tts.h hook (provider, tts_speak, tts_pump) and start_tts.
         tts = source.index('/* ---- Speaking replies (muse_tts.h)')
         start_tts = source[tts:source.index('\n}\n', source.index('static void start_tts(void)')) + 3]
+        # The real playback path: the resampler, then pace_silently() and decode()
+        # (the session's minimp3 decode and resample into the reply buffer).
+        resampling = source[source.index('/* ---- Resampling ---- */'):source.index('/* ---- Turn: dictation ---- */')]
+        speech = source[source.index("/* Speaker off: queues the shown message's silence"):
+                        source.index('/* Ends the turn once the reply is complete')]
         # The voice task's caption lookup, with the playback-cursor helpers it uses.
         lookup = source[source.index('/* Both caption paging and the rim follow'):source.index('static uint32_t reply_frames(')]
         frames = source.index('static uint32_t reply_frames(')
@@ -79,6 +84,7 @@ class ChatSession(unittest.TestCase):
 #endif
 #include "muse_tts.h"
 static void tts_cancel(void);   /* defined with the muse_tts.h hook below; a retraction calls it */
+static void tts_queue_early(int i);   /* defined with the hook below; add_reply_text calls it */
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
@@ -104,10 +110,31 @@ static char last_caption[EV_TEXT];
 static int done_events;
 static int64_t clock_us = 12345;
 static char done_text[EV_TEXT], console_type[32], console_fields[128];
-enum mark_t { M_TEXT, M_DONE, M_SENT, M_MP3 };
+enum mark_t { M_TEXT, M_DONE, M_SENT, M_MP3, M_AUDIO };
 static void mark(mark_t) {}
 static int mp3_inits;   /* tts_speak() resets the decoder for each spoken message */
-extern "C" void mp3dec_init(mp3dec_t *dec) { memset(dec, 0, sizeof(*dec)); mp3_inits++; }
+/* The vendored mp3dec_init, counted (the inner call is the macro's own name, so
+ * it is not expanded again). */
+#define mp3dec_init(d) (mp3_inits++, mp3dec_init(d))
+static std::atomic<uint32_t> s_gen{0};
+/* The reply audio buffer (s_out): a bounded byte store the test drains. */
+typedef int StreamBufferHandle_t;
+static StreamBufferHandle_t s_out;
+static uint8_t s_out_buf[OUT_BYTES];
+static size_t s_out_used;
+static int64_t out_nonzero;   /* non-zero PCM samples handed to the voice task */
+static size_t xStreamBufferSpacesAvailable(StreamBufferHandle_t) { return OUT_BYTES - s_out_used; }
+static size_t xStreamBufferSend(StreamBufferHandle_t, const void *p, size_t n, int) {
+    size_t room = OUT_BYTES - s_out_used;
+    if (n > room) n = room;
+    const int16_t *s = static_cast<const int16_t *>(p);
+    for (size_t i = 0; i < n / 2; i++) if (s[i]) out_nonzero++;
+    memcpy(s_out_buf + s_out_used, p, n);
+    s_out_used += n;
+    return n;
+}
+static size_t drain_out(void) { size_t n = s_out_used; s_out_used = 0; return n; }
+static int16_t *s_pcm, *s_pcm16;   /* decode()'s scratch, as muse_chat_start allocates */
 static int64_t now_us() { return clock_us; }
 static void emit(muse_chat_ev_t type, const char *text) {
     if (s_turn.text) return;
@@ -153,9 +180,10 @@ static bool ensure_connected() { return true; }
 /* Settings > Chat: the main chat, so bodies are as before (its side chats: test_muse_side_chat.py). */
 static bool turn_chat() { return true; }
 bool muse_chat_configured() { return true; }
-static void resampler_init(resampler_t *, int, int) {}
 static void on_dictation_end(bool) {}
 static void log_marks() {}
+static bool speaker_on = true;   /* muse_settings.h: off shows replies, never asks the provider */
+extern "C" bool muse_settings_speaker_on(void) { return speaker_on; }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 /* The real review store, read back whole: one page holds all of it here. */
 int muse_chat_caption_page(const char *text, int, char *out, size_t cap) {
@@ -187,10 +215,11 @@ static void *fail_one_malloc(size_t n) {
 static void disconnect(const char *) { disconnects++; }
 static bool open_note(void) { note_opens++; return true; }   /* the voice note's request (test_muse_voice_note.py) */
 static bool send_reset(int64_t) { return true; }
-''' + done + reset + handlers + start_tts + lookup + check + chat + begin_turn + r'''
+''' + resampling + done + reset + handlers + start_tts + speech + lookup + check + chat + begin_turn + r'''
 static void begin(bool typed = false) {
     clock_us = 12345;
     assert(turn_start(s_turn.gen + 1, typed));
+    s_gen.store(s_turn.gen);   /* decode() only sends audio of the current generation */
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_us = clock_us;
     s_turn.acked = true;
@@ -312,7 +341,7 @@ static void paced_to_the_kept_text() {
 }
 /* A muse_tts.h provider: records what it's asked, hands over `fake_mp3`. */
 static char tts_text[TEXT_MAX];
-static int tts_starts, tts_cancels;
+static int tts_starts, tts_cancels, tts_reads;
 static bool tts_accepts = true;
 static muse_tts_state_t tts_st = MUSE_TTS_RUNNING;
 static const uint8_t *fake_mp3;
@@ -323,6 +352,7 @@ static bool fake_start(const char *text) {
     return tts_accepts;
 }
 static size_t fake_read(uint8_t *buf, size_t len) {
+    tts_reads++;
     size_t n = fake_mp3_len - fake_mp3_off < len ? fake_mp3_len - fake_mp3_off : len;
     memcpy(buf, fake_mp3 + fake_mp3_off, n);
     fake_mp3_off += n;
@@ -332,7 +362,7 @@ static muse_tts_state_t fake_state(void) { return tts_st; }
 static void fake_cancel(void) { tts_cancels++; }
 static const muse_tts_provider_t fake_tts = {fake_start, fake_read, fake_state, fake_cancel};
 static void tts_reset(const uint8_t *mp3, size_t len, muse_tts_state_t st, bool accepts) {
-    tts_starts = tts_cancels = 0;
+    tts_starts = tts_cancels = tts_reads = 0;
     tts_text[0] = '\0';
     tts_accepts = accepts;
     tts_st = st;
@@ -340,6 +370,8 @@ static void tts_reset(const uint8_t *mp3, size_t len, muse_tts_state_t st, bool 
     fake_mp3_len = len;
     fake_mp3_off = 0;
     if (!s_turn.mp3) s_turn.mp3 = static_cast<uint8_t *>(malloc(MP3_BUF));
+    if (!s_pcm) s_pcm = static_cast<int16_t *>(malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t)));
+    if (!s_pcm16) s_pcm16 = static_cast<int16_t *>(malloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 8) * sizeof(int16_t)));
 }
 static void spoken_by_the_provider() {
     /* A provider takes the reply: the message waits on its MP3, not on silence. */
@@ -1697,6 +1729,200 @@ static void typed_turn_is_never_spoken() {
     muse_tts_set_provider(nullptr);
     s_turn.texts = nullptr;
 }
+/* Speaker off at the start: the reply is shown at reading pace and the provider
+ * is never asked — no synthesis request, no MP3 fetch. A mute mid-speech keeps
+ * the stream going; only the audio write is muted (muse_audio.c). */
+static void speaker_off_never_asks_the_provider() {
+    static const uint8_t mp3[300] = {0xff, 0xfb};
+    muse_tts_set_provider(&fake_tts);
+    tts_reset(mp3, sizeof(mp3), MUSE_TTS_RUNNING, true);
+    speaker_on = false;
+    voice_reply({"Hello there"});
+    start_tts();
+    const msg_t &m = s_turn.msgs[0];
+    assert(tts_starts == 0 && tts_reads == 0);   /* nothing sent, nothing fetched */
+    assert(m.tts == TTS_ACTIVE && s_turn.tts_msg == 0 && !s_turn.spoken && s_turn.silent);
+    assert(m.pcm_frames == (uint32_t)(11 * MIC_RATE / TEXT_CHARS_PER_S));   /* reading pace */
+    assert(captions == 1 && !strcmp(last_caption, "Hello there"));   /* the text still shows */
+    /* Speaker back on: the next reply is spoken again. */
+    speaker_on = true;
+    voice_reply({"Hello again"});
+    start_tts();
+    assert(tts_starts == 1 && s_turn.spoken && !s_turn.silent);
+    /* Mute mid-speech: the fetch keeps going, as upstream #326. */
+    speaker_on = false;
+    tts_pump();
+    assert(tts_reads > 0 && s_turn.spoken && s_turn.mp3_len == sizeof(mp3));
+    speaker_on = true;
+    muse_tts_set_provider(nullptr);
+    s_turn.texts = nullptr;
+}
+/* The real MP3 (components/muse/test_reply.mp3), decoded by the vendored minimp3
+ * through the session's own tts_pump/decode path (#326's real-decoder tests). */
+static size_t load_real_mp3(uint8_t *buf, size_t cap) {
+    FILE *f = fopen(TEST_MP3_PATH, "rb");
+    assert(f);
+    size_t len = fread(buf, 1, cap, f);
+    fclose(f);
+    assert(len > 1000);
+    return len;
+}
+static void real_decoder_plays_a_reply() {
+    static uint8_t mp3[64 * 1024];
+    size_t len = load_real_mp3(mp3, sizeof(mp3));
+    muse_tts_set_provider(&fake_tts);
+    tts_reset(mp3, len, MUSE_TTS_RUNNING, true);
+    voice_reply({"Hello there, this reply is really spoken."});
+    start_tts();
+    assert(s_turn.spoken && s_turn.tts_msg == 0);
+    tts_pump();                      /* the whole file arrives */
+    tts_st = MUSE_TTS_DONE;
+    tts_pump();
+    assert(s_turn.mp3_ended && s_turn.mp3_len == len);
+    msg_t &m = s_turn.msgs[0];
+    int rounds = 0;
+    while (m.tts != TTS_FINISHED && rounds++ < 1000) {
+        decode();
+        drain_out();
+    }
+    /* Real frames decoded and resampled: audible PCM, not the sync-byte fake. */
+    assert(m.tts == TTS_FINISHED && s_turn.pcm_out > MIC_RATE && out_nonzero > 0);
+    assert(s_turn.kbps > 0 && s_turn.down_rate > 0);
+    assert(m.pcm_frames == s_turn.pcm_out - m.pcm_start && !s_turn.mp3_len);
+    clock_us += SETTLE_US + 1;
+    check_turn();
+    assert(s_turn.phase == P_IDLE && done_events == 1 && !done_text[0]);
+    muse_tts_set_provider(nullptr);
+    s_turn.texts = nullptr;
+}
+/* Mute mid-speech: the stream and its decode keep advancing (only the audio
+ * write is muted, muse_audio.c); unmuting plays the rest. No cancel, no refetch. */
+static void mute_mid_speech_keeps_streaming() {
+    static uint8_t mp3[64 * 1024];
+    size_t len = load_real_mp3(mp3, sizeof(mp3));
+    muse_tts_set_provider(&fake_tts);
+    tts_reset(mp3, len, MUSE_TTS_RUNNING, true);
+    voice_reply({"Hello there"});
+    start_tts();
+    assert(s_turn.spoken && tts_starts == 1);
+    speaker_on = false;              /* muted after the speech started */
+    tts_pump();
+    decode();
+    drain_out();
+    assert(s_turn.spoken && s_turn.pcm_out > 0 && !tts_cancels && tts_starts == 1);
+    uint32_t mid = s_turn.pcm_out;
+    speaker_on = true;               /* unmuted: the rest of the audio plays */
+    tts_st = MUSE_TTS_DONE;
+    int rounds = 0;
+    while (s_turn.msgs[0].tts != TTS_FINISHED && rounds++ < 1000) {
+        decode();
+        drain_out();
+    }
+    assert(s_turn.msgs[0].tts == TTS_FINISHED && s_turn.pcm_out > mid && !tts_cancels);
+    muse_tts_set_provider(nullptr);
+    s_turn.texts = nullptr;
+}
+/* Speaking is exempt from the 180 s turn cap while audio progresses; a stall
+ * (no audio or text for SPEECH_STALL_US) ends the turn incomplete. */
+static void speaking_turn_outlives_the_turn_cap() {
+    static const uint8_t mp3[300] = {0xff, 0xfb};
+    muse_tts_set_provider(&fake_tts);
+    tts_reset(mp3, sizeof(mp3), MUSE_TTS_RUNNING, true);
+    voice_reply({"Hello there"});
+    start_tts();
+    assert(s_turn.spoken && s_turn.tts_msg == 0);
+    for (int s = 10; s <= 200; s += 10) {   /* past TURN_CAP_US, audio still advancing */
+        clock_us = s_turn.start_us + s * 1000000LL;
+        s_turn.pcm_out += 10 * MIC_RATE;
+        check_turn();
+        assert(s_turn.phase == P_WAIT_REPLY && !done_events);
+    }
+    clock_us += SPEECH_STALL_US + 1;        /* nothing advances: the watchdog fires */
+    check_turn();
+    assert(s_turn.phase == P_IDLE && done_events == 1 && !strcmp(done_text, "REPLY INCOMPLETE"));
+    muse_tts_set_provider(nullptr);
+    s_turn.texts = nullptr;
+}
+/* A speaking turn that keeps progressing still ends at its own longer cap. */
+static void speaking_turn_hits_its_own_cap() {
+    static const uint8_t mp3[300] = {0xff, 0xfb};
+    muse_tts_set_provider(&fake_tts);
+    tts_reset(mp3, sizeof(mp3), MUSE_TTS_RUNNING, true);
+    voice_reply({"Hello there"});
+    start_tts();
+    clock_us = s_turn.start_us + SPEAKING_CAP_US;
+    s_turn.pcm_out += MIC_RATE;
+    check_turn();
+    assert(s_turn.phase == P_WAIT_REPLY && !done_events);
+    clock_us++;
+    check_turn();
+    assert(s_turn.phase == P_IDLE && done_events == 1 && !strcmp(done_text, "REPLY INCOMPLETE"));
+    muse_tts_set_provider(nullptr);
+    s_turn.texts = nullptr;
+}
+/* Text left out at a retention limit is reported: the turn ends incomplete
+ * (voice: REPLY INCOMPLETE; typed: "complete":false), never a silent prefix. */
+static void text_overflow_ends_the_turn_incomplete() {
+    static char big[TEXT_MAX + 100];
+    memset(big, 'a', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    const char *kept = voice_reply({big});
+    assert(strlen(kept) == TEXT_MAX - 1 && s_turn.text_overflow);
+    s_turn.msgs[0].tts = TTS_FINISHED;
+    clock_us += SETTLE_US + 1;
+    check_turn();
+    assert(s_turn.phase == P_IDLE && done_events == 1 && !strcmp(done_text, "REPLY INCOMPLETE"));
+    /* A typed turn reports it to the console reader the same way. */
+    s_turn.texts = s_texts;
+    begin(true);
+    event("delta.message_start", "typed", "note");
+    event("delta.text_append", "typed", "", big);
+    event("delta.message_done", "typed");
+    clock_us += SETTLE_US + 1;
+    console_events = 0;
+    check_turn();
+    assert(console_events == 1 && !strcmp(console_type, "done"));
+    assert(!strcmp(console_fields, "\"messages\":1,\"complete\":false"));
+    /* Within the limit: complete as before. */
+    voice_reply({"Short reply"});
+    assert(!s_turn.text_overflow);
+    s_turn.msgs[0].tts = TTS_FINISHED;
+    clock_us += SETTLE_US + 1;
+    check_turn();
+    assert(done_events == 1 && !done_text[0]);
+    s_turn.texts = nullptr;
+}
+/* The turn's shared text budget (TURN_TEXT_MAX): under it every message is kept
+ * whole; past it the rest is left out and the turn ends incomplete. */
+static void turn_text_budget_ends_the_turn_incomplete() {
+    static char piece[30001];
+    memset(piece, 'a', sizeof(piece) - 1);
+    piece[sizeof(piece) - 1] = '\0';
+    for (int count : {4, 5}) {   /* 4 x 30000 under 128 KiB, 5 over */
+        s_turn.texts = s_texts;
+        begin();
+        for (int i = 0; i < count; i++) {
+            char id[16];
+            snprintf(id, sizeof(id), "m%d", i);
+            event("delta.message_start", id, "note");
+            event("delta.text_append", id, "", piece);
+            event("delta.message_done", id);
+        }
+        assert(s_turn.nmsgs == count);
+        if (count == 4) {
+            assert(!s_turn.text_overflow && s_turn.text_kept == 4 * 30000);
+        } else {
+            assert(s_turn.text_overflow && s_turn.text_kept == TURN_TEXT_MAX);
+            assert(strlen(s_turn.texts + 4 * TEXT_MAX) == TURN_TEXT_MAX - 4 * 30000);
+        }
+        for (int i = 0; i < count; i++) s_turn.msgs[i].tts = TTS_FINISHED;
+        clock_us += SETTLE_US + 1;
+        check_turn();
+        assert(s_turn.phase == P_IDLE && done_events == 1);
+        assert(!strcmp(done_text, count == 4 ? "" : "REPLY INCOMPLETE"));
+    }
+    s_turn.texts = nullptr;
+}
 static void message_given_text_again_is_paced_again() {
     s_turn.texts = static_cast<char *>(calloc(MAX_MSGS, TEXT_MAX));
     begin();
@@ -2338,6 +2564,13 @@ int main(int argc, char **argv) {
     case 202: provider_must_be_whole(); break;
     case 203: retracted_reply_stops_the_provider(); break;
     case 204: typed_turn_is_never_spoken(); break;
+    case 205: speaker_off_never_asks_the_provider(); break;
+    case 206: real_decoder_plays_a_reply(); break;
+    case 207: mute_mid_speech_keeps_streaming(); break;
+    case 208: speaking_turn_outlives_the_turn_cap(); break;
+    case 209: speaking_turn_hits_its_own_cap(); break;
+    case 210: text_overflow_ends_the_turn_incomplete(); break;
+    case 211: turn_text_budget_ends_the_turn_incomplete(); break;
     case 6: capped_voice(false); break;
     case 7: capped_voice(true); break;
     case 8: completed_voice(); break;
@@ -2549,7 +2782,10 @@ int main(int argc, char **argv) {
         (out / 'session.cpp').write_text(code)
         flags = ['-Wall', '-Wextra', '-Werror', '-I', str(JSON),
                  '-I', str(ROOT / 'tests'), '-I', str(ROOT / 'components/muse'),
-                 '-I', str(ROOT / 'components/minimp3/include')]
+                 '-I', str(ROOT / 'components/minimp3/include'),
+                 '-DTEST_MP3_PATH="' + str(ROOT / 'components/muse/test_reply.mp3') + '"']
+        # The vendored decoder compiles as-is, without the harness's -Werror.
+        minimp3_flags = [f for f in flags if f != '-Werror']
         commands = [
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags, '-pthread',
              '-I', str(ROOT / 'simulator/compat'), '-c', str(ROOT / 'components/muse/muse_options.c'), '-o', str(out / 'options.o')],
@@ -2557,11 +2793,15 @@ int main(int argc, char **argv) {
              '-c', str(ROOT / 'components/muse/muse_options_json.c'), '-o', str(out / 'options-json.o')],
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *flags,
              '-c', *cjson_source(JSON), '-o', str(out / 'cjson.o')],
+            [*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', *minimp3_flags,
+             '-c', str(ROOT / 'components/minimp3/src/minimp3.c'), '-o', str(out / 'minimp3.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags,
-             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'), '-o', str(out / 'session')],
+             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'),
+             str(out / 'minimp3.o'), '-o', str(out / 'session')],
             # The same handlers under the host sanitizers, for cases whose failure is a read of freed memory.
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, *sanitizer_flags('-fno-sanitize-recover=undefined'),
-             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'), '-o', str(out / 'session-asan')],
+             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'),
+             str(out / 'minimp3.o'), '-o', str(out / 'session-asan')],
         ]
         # The Watcher keeps whole replies for review: the same handlers, with the
         # real review store and fake FreeRTOS/heap headers.
@@ -2580,13 +2820,20 @@ int main(int argc, char **argv) {
             [*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11', *flags, *watcher,
              '-c', str(ROOT / 'components/muse/muse_review.c'), '-o', str(out / 'review.o')],
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, *watcher,
-             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'), str(out / 'review.o'), '-o', str(out / 'session-watcher')],
+             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'), str(out / 'cjson.o'),
+             str(out / 'minimp3.o'), str(out / 'review.o'), '-o', str(out / 'session-watcher')],
         ]
         latest = [flag.replace('CONFIG_MUSE_BOARD_SENSECAP_WATCHER', 'CONFIG_MUSE_LATEST_REPLY') for flag in watcher]
         commands += [
             [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, *latest,
              str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'),
-             str(out / 'cjson.o'), str(out / 'review.o'), '-o', str(out / 'session-latest')],
+             str(out / 'cjson.o'), str(out / 'minimp3.o'), str(out / 'review.o'), '-o', str(out / 'session-latest')],
+        ]
+        # The 216 board: full 32 KiB retention without the review screen.
+        commands += [
+            [*shlex.split(os.environ.get('CXX', 'c++')), '-std=gnu++17', *flags, '-DCONFIG_MUSE_BOARD_WAVESHARE_S3_216=1',
+             str(out / 'session.cpp'), str(out / 'options.o'), str(out / 'options-json.o'),
+             str(out / 'cjson.o'), str(out / 'minimp3.o'), '-o', str(out / 'session-216')],
         ]
         for command in commands:
             result = subprocess.run(command, capture_output=True, text=True)
@@ -2595,9 +2842,11 @@ int main(int argc, char **argv) {
         cls.binary = out / 'session'
         cls.watcher_binary = out / 'session-watcher'
         cls.asan_binary = out / 'session-asan'
+        cls.board216_binary = out / 'session-216'
 
-    def run_case(self, case, watcher=False, asan=False):
-        binary = self.watcher_binary if watcher else self.asan_binary if asan else self.binary
+    def run_case(self, case, watcher=False, asan=False, board216=False):
+        binary = self.watcher_binary if watcher else self.asan_binary if asan else \
+            self.board216_binary if board216 else self.binary
         result = subprocess.run([str(binary), str(case)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -2645,6 +2894,28 @@ int main(int argc, char **argv) {
 
     def test_a_typed_turns_reply_is_never_spoken(self):
         self.run_case(204)
+
+    def test_speaker_off_never_asks_the_provider(self):
+        self.run_case(205)
+
+    def test_tts_real_decoder_plays_a_reply(self):
+        self.run_case(206)
+
+    def test_tts_mute_mid_speech_keeps_streaming_and_unmute_plays_the_rest(self):
+        self.run_case(207)
+
+    def test_speaking_turn_outlives_the_turn_cap_until_it_stalls(self):
+        self.run_case(208)
+
+    def test_speaking_turn_hits_its_own_longer_cap(self):
+        self.run_case(209)
+
+    def test_text_overflow_is_reported_not_a_silent_prefix(self):
+        self.run_case(210)
+        self.run_case(210, board216=True)
+
+    def test_turn_text_budget_is_reported_when_crossed(self):
+        self.run_case(211, board216=True)
 
     def test_busy_voice_without_messages_fails_at_cap(self):
         self.run_case(6)

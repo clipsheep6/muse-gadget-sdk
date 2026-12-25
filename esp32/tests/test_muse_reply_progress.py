@@ -24,7 +24,7 @@ class ReplyProgress(unittest.TestCase):
     def test_playback_duration_corrections_completion_and_caption_clock(self):
         source=(ROOT/'components/muse/muse_chat_session.cpp').read_text()
         start=source.index('static int reply_message_at(')
-        functions=source[start:source.index('extern "C" size_t muse_chat_turn_read(',start)]
+        functions=source[start:source.index('extern "C" bool muse_chat_reply_text(',start)]
         code=r'''
 #include <cassert>
 #include <cstdint>

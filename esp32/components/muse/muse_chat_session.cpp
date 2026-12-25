@@ -153,11 +153,13 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define MP3_DECODE_JUNK_TOTAL (64 * 1024)  /* nor in all: a file's whole search stays bounded */
 #define EV_TEXT 72
 #define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
-#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
-#define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY || \
+    CONFIG_MUSE_BOARD_WAVESHARE_S3_216 || CONFIG_MUSE_BOARD_AIDOL_P4
+#define TEXT_MAX (32 * 1024)               /* the whole reply, kept for speech and review, in PSRAM */
 #else
 #define TEXT_MAX CAPTION_TEXT
 #endif
+#define TURN_TEXT_MAX (128 * 1024)         /* one turn's kept text, all its messages together */
 /* The part of a message's kept text the automatic captions pace and show. */
 #define CAPTION_LEN(text) strnlen((text), CAPTION_TEXT - 1)
 #define SPEECH_CHARS_PER_S 14              /* until the speech's length is known */
@@ -174,6 +176,8 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define FINAL_TIMEOUT_US (15 * 1000000LL)  /* release -> final transcript */
 #define REPLY_TIMEOUT_US (60 * 1000000LL)  /* chat posted -> first assistant message */
 #define TURN_CAP_US (180 * 1000000LL)
+#define SPEAKING_CAP_US (600 * 1000000LL)  /* a turn actively speaking: its own, longer cap */
+#define SPEECH_STALL_US (30 * 1000000LL)   /* speaking with no audio or text progress: stalled */
 #define SETTLE_US (3 * 1000000LL)          /* quiet period that ends a turn */
 #define BUSY_HOLD_US (20 * 1000000LL)      /* how long a busy agent keeps it open */
 #define TEXT_REPLY_TIMEOUT_US (5 * 60 * 1000000LL)   /* typed turns: agents can work a while */
@@ -360,6 +364,8 @@ struct turn_t {
     bool note_moved;         /* its side chat was refused and replaced: the note goes again, to the new one */
 #endif
     char *texts;             /* MAX_MSGS * TEXT_MAX: each message's text */
+    size_t text_kept;        /* bytes kept in texts this turn (TURN_TEXT_MAX budget; cleared text still counts) */
+    bool text_overflow;      /* text was left out at a retention limit: the turn ends incomplete */
     uint32_t pcm_out;        /* reply audio frames handed to the voice task */
     char committed[512];     /* finals that arrived before the half-close */
     char partial[512];
@@ -377,6 +383,9 @@ struct turn_t {
     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
     bool spoken;             /* tts_msg's MP3 comes from the muse_tts.h provider */
+    int64_t speech_progress_us;   /* last audio/text progress while speaking (the stall watchdog) */
+    uint32_t speech_pcm;     /* pcm_out at that progress */
+    size_t speech_text;      /* reply text bytes at that progress */
     bool taken_back;         /* the reply shown was emptied with nothing in its place: the caption shows nothing */
     uint8_t *mp3;            /* MP3_BUF */
     size_t mp3_len;
@@ -514,6 +523,13 @@ extern "C" void muse_dictation_locked(void)
 
 static std::atomic<bool> s_incoming{false};   /* a reply is held: muse_chat_incoming() */
 static std::atomic<bool> s_incoming_used{false};   /* a voice task plays them (the Voice PE's doesn't) */
+#if CONFIG_MUSE_LOCAL_TEST
+/* Offline mock reply (muse_chat_mock_reply): a turn the cloud never sent.
+ * s_mock_turn lets ensure_connected succeed without Wi-Fi; s_mock_running
+ * marks the turn incoming_play started, so the pump knows when it ends. */
+static bool s_mock_turn;
+static bool s_mock_running;
+#endif
 
 /* Turn milestones, logged together when the turn ends. */
 enum mark_t : uint8_t { M_RELEASE, M_SENT, M_ACK, M_TEXT, M_DONE, M_TTS, M_MP3, M_AUDIO, M_COUNT };
@@ -528,6 +544,7 @@ static int s_sent_slot;               /* the SENT_PAGE_S period whose page is up
 
 static void mark(mark_t m);
 static void tts_cancel(void);   /* muse_tts.h: drops the provider's request in flight */
+static void tts_queue_early(int i);   /* first sentence ready: queue speech before message_done */
 static bool open_note(void);
 static void log_marks(void);
 static int16_t *s_pcm;       /* MINIMP3_MAX_SAMPLES_PER_FRAME */
@@ -1552,6 +1569,11 @@ static bool connection_answers(void);
 
 static bool ensure_connected(void)
 {
+#if CONFIG_MUSE_LOCAL_TEST
+    if (s_mock_turn) {
+        return true;   /* offline mock reply: no VM, no Wi-Fi (muse_chat_mock_reply) */
+    }
+#endif
     if (s_connected && connection_answers()) {
         return true;
     }
@@ -1676,6 +1698,11 @@ static void turn_fail(const char *why)
 /* Ends the turn once its reply is in; `complete` is false when it was cut off. */
 static void turn_done(bool complete)
 {
+    if (complete && s_turn.text_overflow) {
+        /* Text was left out at a retention limit: say so, not a silent prefix. */
+        ESP_LOGW(TAG, "reply text was cut at the retention limit");
+        complete = false;
+    }
     if (s_turn.text) {
         muse_chat_console("done", nullptr, "\"messages\":%d,\"complete\":%s", s_turn.nmsgs,
                            complete ? "true" : "false");
@@ -2516,12 +2543,25 @@ static void append_visible(msg_t &m, const char *text, size_t add)
         }
         /* What fits, ending on a whole character (a cut one shows as a box).
          * Once some is left out nothing more is added, or the rest of the
-         * reply would join on after the gap. */
+         * reply would join on after the gap. The turn's budget is shared by
+         * all its messages; text left out is reported (turn_done ends the
+         * turn incomplete), never a silent prefix. */
         size_t used = strlen(full);
         if (used == m.len) {
-            size_t take = add < TEXT_MAX - 1 - used ? add : TEXT_MAX - 1 - used;
+            size_t room = TEXT_MAX - 1 - used;
+            size_t budget = TURN_TEXT_MAX - s_turn.text_kept;
+            if (budget < room) {
+                room = budget;
+            }
+            size_t take = add < room ? add : room;
             memcpy(full + used, text, take);
-            full[take < add ? whole_chars(full, used + take) : used + take] = '\0';
+            size_t kept = take < add ? whole_chars(full, used + take) : used + take;
+            full[kept] = '\0';
+            s_turn.text_kept += kept - used;
+            if (kept < used + add && !s_turn.text_overflow) {
+                s_turn.text_overflow = true;
+                ESP_LOGW(TAG, "reply text over the retention limit; the rest is left out");
+            }
         }
     }
     m.len += add;
@@ -2817,6 +2857,7 @@ static void add_reply_text(int i, const char *text)
     msg_t &m = s_turn.msgs[i];
     mark(M_TEXT);
     append_text(m, text);
+    tts_queue_early(i);   /* first sentence first: speak it while the rest streams */
     show_reply_start(m);   /* ignored once the speech starts */
 }
 
@@ -3154,6 +3195,11 @@ static void incoming_play(uint32_t gen)
     memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
     s_turn.phase = P_WAIT_REPLY;
     s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
+#if CONFIG_MUSE_LOCAL_TEST
+    if (s_mock_turn) {
+        s_mock_running = true;   /* the offline mock turn is now live: pump it */
+    }
+#endif
     s_turn.agent_busy = s_pending.busy;
     s_turn.chat_us = s_turn.last_event_us = now_us();
     if (any) {
@@ -3438,6 +3484,89 @@ extern "C" void muse_tts_set_provider(const muse_tts_provider_t *provider)
     s_tts.store(provider);
 }
 
+/* Per-sentence feeding (SPEC §4.2 step 2): the first complete sentence goes to
+ * start() as soon as it is ready, the rest pipeline one request at a time while
+ * the buffered audio plays. s_feed tracks the message and the unfed byte offset;
+ * the provider's generation counter drops a cancelled request's bytes. */
+static struct {
+    int msg;        /* message being fed, or -1 */
+    size_t pos;     /* byte offset of the next unfed text */
+} s_feed = { -1, 0 };
+
+/* End offset of the next sentence to feed from pos, or 0 if none is ready.
+ * Splits on sentence punctuation (。！？!?；;) or newline; a short sentence
+ * merges into the next until it reaches 8 characters (the <=300 ms wait
+ * alternative is 待标定). With done set, a trailing fragment feeds as-is. */
+static size_t feed_sentence_end(const char *s, size_t pos, bool done)
+{
+    size_t len = strlen(s);
+    size_t chars = 0;
+    size_t i = pos;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        size_t adv = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        if (i + adv > len) break;   /* partial character: wait for the rest */
+        bool boundary = c == '\n' || c == '!' || c == '?' || c == ';';
+        if (!boundary && adv == 3) {
+            /* Continuation bytes as unsigned: a signed char never equals 0x80+. */
+            unsigned char b1 = (unsigned char)s[i + 1], b2 = (unsigned char)s[i + 2];
+            if (c == 0xE3 && b1 == 0x80 && b2 == 0x82) boundary = true;   /* 。 */
+            if (c == 0xEF && b1 == 0xBC &&
+                (b2 == 0x81 || b2 == 0x9F || b2 == 0x9B)) boundary = true;   /* ！？； */
+        }
+        i += adv;
+        chars++;
+        if (boundary && chars >= 8) return i;   /* 待标定: 8-char merge threshold */
+    }
+    if (done && len > pos) return len;
+    return 0;
+}
+
+/* Feeds the next sentence of the message being spoken. True if a new request
+ * started. The provider holds one request at a time, so this runs only after
+ * the previous sentence's bytes are fully drained (DONE + an empty read). */
+static bool tts_feed_next(void)
+{
+    const muse_tts_provider_t *tts = s_tts.load();
+    int i = s_feed.msg;
+    if (!tts || i < 0 || !s_turn.texts) return false;
+    const char *text = s_turn.texts + i * TEXT_MAX;
+    size_t end = feed_sentence_end(text, s_feed.pos, s_turn.msgs[i].done);
+    if (!end) return false;
+    char *mut = const_cast<char *>(text);
+    char save = mut[end];
+    mut[end] = '\0';   /* start() copies before returning (muse_tts.h) */
+    bool ok = tts->start(text + s_feed.pos);
+    mut[end] = save;
+    if (ok) s_feed.pos = end;
+    return ok;
+}
+
+/* Queue message i for speech as soon as its first sentence is complete, while
+ * the rest still streams (SPEC §4.2 step 2). Only voiced turns; start_tts still
+ * decides spoken vs shown. */
+static void tts_queue_early(int i)
+{
+    msg_t &m = s_turn.msgs[i];
+    if (m.tts != TTS_NONE || s_turn.text || !s_tts.load() || !s_turn.texts) return;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (s_turn.ui_text) return;   /* its on-screen reply pacing starts at message_done */
+#endif
+    if (feed_sentence_end(s_turn.texts + i * TEXT_MAX, 0, m.done)) {
+        m.tts = TTS_QUEUED;
+    }
+}
+
+/* All reply text bytes this turn: progress for the speech stall watchdog. */
+static size_t turn_text_bytes(void)
+{
+    size_t n = 0;
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        n += s_turn.msgs[i].len;
+    }
+    return n;
+}
+
 /* Asks the provider to speak message i. True if it took it: the MP3 state is
  * reset for decode(), which tts_pump() feeds. */
 static bool tts_speak(int i)
@@ -3445,12 +3574,21 @@ static bool tts_speak(int i)
     const muse_tts_provider_t *tts = s_tts.load();
     const char *text = s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
     s_turn.spoken = false;
-    if (!tts || !text || !text[0] || !tts->start(text)) {
+    if (!tts || !text || !text[0]) {
+        return false;
+    }
+    s_feed.msg = i;
+    s_feed.pos = 0;
+    if (!tts_feed_next()) {   /* the first sentence (short ones merged) */
+        s_feed.msg = -1;
         return false;
     }
     s_turn.msgs[i].pcm_frames = 0;
     s_turn.spoken = true;
     s_turn.silent = false;
+    s_turn.speech_progress_us = now_us();
+    s_turn.speech_pcm = s_turn.pcm_out;
+    s_turn.speech_text = turn_text_bytes();
     s_turn.mp3_len = 0;
     s_turn.mp3_ended = false;
     s_turn.kbps = 0;
@@ -3467,6 +3605,8 @@ static void tts_cancel(void)
         tts->cancel();
     }
     s_turn.spoken = false;
+    s_feed.msg = -1;
+    s_feed.pos = 0;
 }
 
 /* Speaker off (or not spoken): message i is shown in silence, paced to the
@@ -3511,6 +3651,18 @@ static void tts_pump(void)
     }
     bool drained = s_turn.mp3_len + MP3_POLL_ROOM < MP3_BUF;   /* stopped on an empty read, not a full buffer */
     if (st != MUSE_TTS_RUNNING && drained) {
+        /* Per-sentence pipeline: the current sentence is fully buffered, so start
+         * the next while this one plays. Only end the audio when no more text can
+         * come (message done and all of it fed). */
+        if (st == MUSE_TTS_DONE && s_feed.msg >= 0 && s_turn.texts) {
+            int fi = s_feed.msg;
+            const char *ft = s_turn.texts + fi * TEXT_MAX;
+            bool more = !s_turn.msgs[fi].done || s_feed.pos < strlen(ft);
+            if (more) {
+                if (tts_feed_next()) return;          /* next sentence fetching */
+                if (!s_turn.msgs[fi].done) return;    /* its next sentence not complete yet */
+            }
+        }
         s_turn.mp3_ended = true;   /* decode() drains the rest, then finishes */
     }
 }
@@ -3557,8 +3709,11 @@ static void start_tts(void)
         m.tts = TTS_ACTIVE;
         s_turn.tts_msg = i;
         /* Speech is the voice session's: a typed (or on-screen) turn's reply has no
-         * task draining its audio, so the provider is never asked for it. */
-        bool voiced = !s_turn.text;
+         * task draining its audio, so the provider is never asked for it. Speaker
+         * off at the start: shown, not synthesized — no text goes to the provider
+         * and no MP3 is fetched. A mute mid-speech keeps streaming, muted at the
+         * audio write (muse_audio.c). */
+        bool voiced = !s_turn.text && muse_settings_speaker_on();
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         voiced = voiced && !s_turn.ui_text;
 #endif
@@ -3752,7 +3907,24 @@ static void check_turn(void)
             break;
         }
     }
-    if (t - s_turn.start_us > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
+    /* Speaking is exempt from the 180 s cap: a long reply plays on, bounded by
+     * SPEAKING_CAP_US overall and a watchdog that only fires when neither audio
+     * nor text has progressed for SPEECH_STALL_US (upstream #326/#95). */
+    bool speaking = s_turn.tts_msg >= 0 && s_turn.spoken && !s_turn.silent;
+    if (speaking) {
+        size_t text_bytes = turn_text_bytes();
+        if (s_turn.pcm_out != s_turn.speech_pcm || text_bytes != s_turn.speech_text) {
+            s_turn.speech_pcm = s_turn.pcm_out;
+            s_turn.speech_text = text_bytes;
+            s_turn.speech_progress_us = t;
+        }
+        if (t - s_turn.speech_progress_us > SPEECH_STALL_US) {
+            ESP_LOGW(TAG, "speech stalled: no audio or text progress");
+            turn_done(false);
+            return;
+        }
+    }
+    if (t - s_turn.start_us > (text ? TEXT_TURN_CAP_US : speaking ? SPEAKING_CAP_US : TURN_CAP_US)) {
         ESP_LOGW(TAG, "turn hit the time cap");
         /* A voice turn that waited out the cap on a busy agent got no reply at all. */
         if (!text && !ours) {
@@ -4854,6 +5026,24 @@ static void chat_task(void *arg)
                 handle(cmd);
             }
         }
+#if CONFIG_MUSE_LOCAL_TEST
+        /* Offline mock reply: pump the reply chain (text -> TTS -> display)
+         * without a socket. incoming_play started the turn; start_tts feeds
+         * the provider, decode drains its MP3, check_turn ends it. The real
+         * reply path below is skipped until the mock turn is done. */
+        if (s_mock_turn) {
+            if (s_turn.phase == P_WAIT_REPLY) {
+                start_tts();
+                decode();
+                check_turn();
+            }
+            if (s_mock_running && s_turn.phase == P_IDLE) {
+                s_mock_turn = false;
+                s_mock_running = false;
+            }
+            continue;
+        }
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
         if (!muse_voice_call_poll()) {
             drop_connection("call send failed");
@@ -5334,6 +5524,60 @@ extern "C" bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t no
 }
 #endif
 
+#if CONFIG_MUSE_LOCAL_TEST
+/*
+ * Offline mock cloud reply (the local test harness, ux_mock). Holds a
+ * completed assistant row as a late reply and arms the offline mock turn:
+ * the voice task's idle loop takes it through muse_chat_incoming ->
+ * incoming_play, the same text -> TTS -> display chain a real reply uses,
+ * with no VM and no Wi-Fi. False if a turn is already running or out of
+ * memory. The local TTS provider (ux_tts_local) supplies the audio.
+ */
+extern "C" bool muse_chat_mock_reply(const char *text)
+{
+    if (!text || !text[0] || s_mock_turn || s_turn.phase != P_IDLE) {
+        return false;
+    }
+    size_t n = whole_chars(text, strnlen(text, TEXT_MAX - 1));
+    char *kept = static_cast<char *>(psram_alloc(n + 1));
+    cJSON *row = cJSON_CreateObject();
+    if (!kept || !row) {
+        free(kept);
+        cJSON_Delete(row);
+        return false;
+    }
+    memcpy(kept, text, n);
+    kept[n] = '\0';
+    if (!cJSON_AddStringToObject(row, "message_id", "mock-1") ||
+        !cJSON_AddStringToObject(row, "reply_to_message_id", "mock-req") ||
+        !cJSON_AddStringToObject(row, "display_text", kept)) {
+        free(kept);
+        cJSON_Delete(row);
+        return false;
+    }
+    free(kept);
+    pending_clear();
+    strlcpy(s_pending.ids[0], "mock-req", sizeof(s_pending.ids[0]));
+    s_pending.ids[1][0] = '\0';
+    s_pending.nplayed = s_pending.nemptied = 0;
+    s_pending.armed_us = s_pending.status_us = now_us();
+    s_pending.busy = false;
+    s_pending.active = true;
+    s_pending.replies = cJSON_CreateArray();
+    if (!s_pending.replies || !cJSON_AddItemToArray(s_pending.replies, row)) {
+        cJSON_Delete(row);
+        cJSON_Delete(s_pending.replies);
+        s_pending.replies = nullptr;
+        s_pending.active = false;
+        return false;
+    }
+    s_mock_turn = true;
+    s_incoming = true;
+    ESP_LOGI(TAG, "offline mock reply held (%u chars): the voice task plays it", (unsigned)n);
+    return true;
+}
+#endif
+
 extern "C" bool muse_chat_incoming(void)
 {
     s_incoming_used = true;
@@ -5438,6 +5682,38 @@ extern "C" bool muse_chat_turn_caption(size_t played, char *out, size_t cap)
     }
 
     return muse_chat_caption_at(text, at, out, cap);
+}
+
+extern "C" bool muse_chat_reply_text(char *out, size_t cap)
+{
+    if (!out || !cap) return false;
+    out[0] = '\0';
+    if (!s_turn.texts) return false;
+    size_t used = 0;
+    bool any = false;
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        const msg_t &m = s_turn.msgs[i];
+        if (!m.len || m.emptied) continue;   /* a reply taken back is no subtitle */
+        const char *text = s_turn.texts + i * TEXT_MAX;
+        size_t len = strnlen(text, TEXT_MAX - 1);
+        if (!len) continue;
+        if (any && cap - 1 - used >= 2) {
+            memcpy(out + used, "\n\n", 2);
+            used += 2;
+        }
+        size_t take = len < cap - 1 - used ? len : cap - 1 - used;
+        if (!take) break;
+        memcpy(out + used, text, take);
+        used += take;
+        out[used] = '\0';
+        any = true;
+        if (used >= cap - 1) break;
+    }
+    if (any) {
+        used = whole_chars(out, used);
+        out[used] = '\0';
+    }
+    return any;
 }
 
 extern "C" size_t muse_chat_turn_read(int16_t *pcm, size_t frames, int wait_ms)
@@ -5646,6 +5922,7 @@ extern "C" size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t ma
     return d.n;
 }
 
+#if CONFIG_MUSE_LOCAL_TEST
 /* Bench test: decodes the embedded test_reply.mp3 exactly as a reply is decoded. */
 extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
 {
@@ -5653,3 +5930,11 @@ extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
     extern const uint8_t mp3_end[] asm("_binary_test_reply_mp3_end");
     return muse_chat_mp3_decode(mp3_start, (size_t)(mp3_end - mp3_start), MIC_RATE * 10, pcm_out, nullptr, 0);
 }
+#else
+/* Release carries no test MP3; the bench key plays nothing. */
+extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
+{
+    *pcm_out = nullptr;
+    return 0;
+}
+#endif

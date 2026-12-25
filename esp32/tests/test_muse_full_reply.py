@@ -87,6 +87,12 @@ static const lv_font_t lv_font_montserrat_20 = { 22, 14, M20_W, false };
 static const lv_font_t lv_font_montserrat_28 = { 30, 19, M28_W, false };
 static const lv_font_t cjk_font = { 17, 16, NULL, true };   /* unscii-16 with the CJK fallback */
 static const lv_font_t muse_font_latin_16 = { 16, 8, NULL, true };   /* Unifont's 8x16 */
+/* muse_ui.c's face fonts, the non-product branch (this harness builds no
+ * CONFIG_MUSE_SETTINGS_PRODUCT): the extracted caption code names them. */
+#define FACE_FINE (&lv_font_montserrat_14)
+#define FACE_TINY (&lv_font_unscii_8)
+#define FACE_CAPTION (&lv_font_unscii_16)
+#define FONT_COMPACT FACE_FINE
 static const lv_font_t *caption_font(void) { return &cjk_font; }
 static int lv_font_get_line_height(const lv_font_t *f) { return f->line_h; }
 static int advance(const lv_font_t *f, uint32_t c)
@@ -200,6 +206,9 @@ static lv_obj_t caption_obj, canvas_obj;
 static lv_obj_t *s_caption_lbl = &caption_obj, *s_canvas = &canvas_obj;
 static int s_w, s_h;
 static bool s_tall, s_tv, s_long;
+/* muse_ui.c's avatar gate: no gate set here, so the avatar is shown (the
+ * band checks the canvas comes back when the full reply lets go). */
+static bool avatar_enabled(void) { return true; }
 
 #include "extracted.inc"
 
