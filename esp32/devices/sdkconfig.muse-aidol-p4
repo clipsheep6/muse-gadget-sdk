@@ -132,7 +132,3 @@ CONFIG_MUSE_216_AEC_FRONTEND=y
 # CONFIG_LV_USE_WIN is not set
 # CONFIG_LV_USE_SPAN is not set
 # CONFIG_LV_USE_LIST is not set
-
-# R5 render measurement (temporary): FPS + CPU% overlay
-CONFIG_LV_USE_SYSMON=y
-CONFIG_LV_USE_PERF_MONITOR=y
