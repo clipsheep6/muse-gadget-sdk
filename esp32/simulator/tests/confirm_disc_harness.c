@@ -414,6 +414,16 @@ int main(int argc, char **argv)
         chrome();
         assert(!lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && s_pair_ok == PAIR_OK_SETUP);
         confirms = 0;
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
+        lv_area_t button;
+        lv_obj_get_coords(s_pair_code, &button);
+        assert(lv_area_get_width(&button) >= 280 && lv_area_get_height(&button) >= 96);
+        assert(lv_obj_get_style_text_font(s_pair_title, 0)->line_height >= lv_font_montserrat_28.line_height);
+        assert(lv_obj_get_style_text_font(s_pair_hint, 0)->line_height >= lv_font_montserrat_20.line_height);
+        tap(button.x1 + 24, button.y1 + 48);
+        assert(confirms == 1);
+        confirms = 0;
+#endif
         elsewhere(&x, &y);
         tap(x, y);
         assert(confirms == 0);

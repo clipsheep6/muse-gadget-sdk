@@ -59,6 +59,9 @@ MUSE_HARNESS = r'''
 #define MUSE_BTN_AUX_RELEASE (1u << 3)
 #define MUSE_BTN_ENTER (1u << 8)
 #define MUSE_BTN_ESCAPE (1u << 9)
+#define MUSE_BTN_POWER_PRESS (1u << 10)
+#define MUSE_BTN_POWER_RELEASE (1u << 11)
+#define MUSE_BTN_POWER_LONG (1u << 12)
 typedef int gpio_num_t;
 typedef struct { gpio_num_t gpio; bool active_high; bool pressed; bool held_at_init; uint8_t stable; uint32_t up_seq; } muse_gpio_button_t;
 static int64_t clock_us;
@@ -95,6 +98,8 @@ static int downs, ups;
 static void post(int type, bool wake) { (void)wake; downs += type == MUSE_PTT_DOWN; ups += type == MUSE_PTT_UP; }
 static int fake_mic(void) { return 0; }
 #include "muse_capacitive_touch.h"
+static bool fake_display_lock(int timeout_ms) { (void)timeout_ms; return true; }
+static void fake_display_unlock(void) {}
 static struct {
     bool (*poll_capacitive_touch)(muse_capacitive_frame_t *);
     int (*audio_init)(void), (*mic_init)(void);
@@ -102,9 +107,12 @@ static struct {
     const char *talk_button;
     unsigned (*poll_buttons)(void);
     void (*keys_stale)(void);   /* a called-off low-battery power-off's (keys_of_unknown_age): none here */
+    bool (*display_lock)(int timeout_ms);
+    void (*display_unlock)(void);
     bool pairing_on_screen, app_touch_exit;
 } board = {
-    .mic_init = fake_mic, .talk_button = "boot" }, *muse_board = &board;
+    .mic_init = fake_mic, .talk_button = "boot",
+    .display_lock = fake_display_lock, .display_unlock = fake_display_unlock }, *muse_board = &board;
 static bool s_talk_down;
 #define MUSE_PASS_WHY_TALK 2
 static bool muse_passcode_locked_at_press(void) { return false; }   /* test_muse_passcode covers the lock */
@@ -2668,10 +2676,10 @@ static void passport_masked(void) {
     assert(confirms == 1 && !pending);
 }
 
-/* The S3 2.16's PWR (a talk key, seen only by the AXP2101's latch): a click whose press and release both latch between
- * two PMU reads (quicker than their 20 ms, or while wait_buttons slept on KEY3 and BOOT) is a tap, as a quick KEY3
- * tap is: after the prompt it confirms; on a dark screen it wakes it. One that latched before the prompt, read after
- * it, confirms nothing. */
+/* The S3 2.16's PWR is the power key only (PRD §5.2), seen by the AXP2101's latch: a click whose press and release
+ * both latch between two PMU reads is POWER press + release, never talk — it confirms nothing and opens no turn
+ * (this harness models the talk path; the power key's own wake/sleep is dedicated_buttons, covered by the PMU tests).
+ * One latched before the prompt, read after it, confirms nothing either. */
 static void s216_reset(void) {
     reset();
     board.poll_buttons = s216_poll;
@@ -2688,13 +2696,7 @@ static void s216_click(void) {
     run(1000, 1100);
     pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* a PWR click between two reads, after the prompt */
     run(1100, 1200);
-    assert(confirms == 1 && !pending && !downs);
-
-    s216_reset();
-    asleep = true;
-    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* a click on the dark screen */
-    run(100, 200);
-    assert(!asleep && wakes == 1);
+    assert(!confirms && pending && !downs);       /* power: confirms nothing, opens no turn */
 
     s216_reset();
     pmu_fail = true;
@@ -2704,15 +2706,15 @@ static void s216_click(void) {
     pmu_fail = false;
     run(1100, 1200);
     assert(!confirms && pending);
-    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* the next click */
+    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* the next click: still power, still no confirm */
     run(1200, 1300);
-    assert(confirms == 1 && !pending);
+    assert(!confirms && pending);
     per_pin = false;
 }
 
-/* The S3 2.16, KEY3 and PWR edges in one poll. KEY3's turn ends and PWR clicks in one poll: PWR takes the turn and
- * lets it go, so nothing stays down. A fresh KEY3 press read in the poll that reads a PWR click from before the prompt
- * counts from KEY3's own evidence, not the click's: it confirms. */
+/* The S3 2.16, KEY3 and PWR edges in one poll. KEY3's turn ends and PWR clicks in one poll: PWR is power, so it
+ * opens no turn — KEY3's release ends the turn and nothing stays down. A fresh KEY3 press after the prompt counts
+ * from KEY3's own evidence and confirms (PWR, the power key, is no talk control to confuse it with). */
 static int64_t s216_ms;
 static void s216_step(void) { clock_us = (s216_ms += 10) * 1000; armed_poll(); poll_once(); }
 static void s216_one_poll(void) {
@@ -2726,52 +2728,45 @@ static void s216_one_poll(void) {
     pin_level[1] = 1;                             /* KEY3 let go: debounced 3 polls on, at a PMU read */
     s216_step(); s216_step();
     assert(s216_key.pressed);
-    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* PWR clicked since the last read */
+    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* PWR clicked since the last read (power, not talk) */
     reads = pmu_reads;
     s216_step();                                  /* KEY3's release and PWR's click in one poll */
     assert(!s216_key.pressed && pmu_reads == reads + 1 && !pmu_sts);
     for (int i = 0; i < 5; i++) s216_step();
-    assert(!s_talk_down && downs == ups);
+    assert(!s_talk_down && downs == ups);         /* PWR's power click took no turn */
 
     s216_reset();
-    pmu_sts = PKEY_NEG_EDGE | PKEY_POS_EDGE;      /* PWR clicked before the prompt */
-    pmu_fail = true;                              /* the PMU's reads fail: the arming's too */
     prompt(1000);
     run(1000, 1100);
     assert(!confirms && pending);
     pin_level[1] = 0;                             /* KEY3 pressed after the prompt */
     s216_ms = 1100;
     while (s216_key.stable + 1 < DEBOUNCE_SAMPLES) s216_step();
-    pmu_fail = false;                             /* the poll KEY3's press debounces in reads PWR's latch too */
     s216_step();
-    assert(s216_key.pressed && !pmu_sts);
+    assert(s216_key.pressed);
     for (int i = 0; i < 3; i++) s216_step();
-    assert(confirms == 1 && !pending);
+    assert(confirms == 1 && !pending);            /* KEY3's own fresh press confirms */
 }
 
-/* The S3 2.16, PWR holding a turn, then let go, pressed and let go again between two PMU reads: the read latches both
- * edges and a short press, so PWR counts as up after it: the turn ends (the click takes it and lets it go), never left
- * open with PWR up; a new PWR press talks again. Let go and pressed again, still held (no short press latched): the
- * release now and the press at the next read (muse_pmu_poll_key), so the new press talks till its release. */
+/* The S3 2.16, PWR pressed and let go in various latch patterns between PMU reads: PWR is the power key, so none of
+ * its press/release/short-press combinations opens a talk turn — talk stays down only on KEY3, never on PWR. */
 static void s216_pwr_release_press_release(void) {
     s216_reset();
     pmu_sts = PKEY_NEG_EDGE;                      /* PWR pressed and held */
     run(100, 200);
-    assert(downs == 1 && s_talk_down);
+    assert(!downs && !s_talk_down);               /* power: no talk turn */
     pmu_sts = PKEY_POS_EDGE | PKEY_NEG_EDGE | PKEY_SHORT;   /* let go, pressed, let go: both edges, a short press */
     run(200, 300);
-    assert(!s_talk_down && downs == ups);
+    assert(!downs && !s_talk_down);
     pmu_sts = PKEY_NEG_EDGE;                      /* pressed again */
     run(300, 400);
-    assert(s_talk_down && downs == ups + 1);
-    /* Let go and pressed again, still held: both edges in one read with no short press (the hold was long, and the new
-     * press isn't let go). Its turn ends and the new press talks until its own release. */
-    pmu_sts = PKEY_POS_EDGE | PKEY_NEG_EDGE;
+    assert(!downs && !s_talk_down);
+    pmu_sts = PKEY_POS_EDGE | PKEY_NEG_EDGE;      /* let go and pressed again, still held */
     run(400, 600);
-    assert(s_talk_down && downs == ups + 1);
-    pmu_sts = PKEY_POS_EDGE;
+    assert(!downs && !s_talk_down);
+    pmu_sts = PKEY_POS_EDGE;                      /* let go */
     run(600, 700);
-    assert(!s_talk_down && downs == ups);
+    assert(!downs && !s_talk_down);
     per_pin = false;
 }
 
@@ -2948,19 +2943,20 @@ static void second_key_release(void) {
     s216_reset();
     pin_level[1] = 0; run(100, 300);              /* KEY3 held */
     assert(downs == 1 && s_talk_down);
-    pmu_sts = PKEY_NEG_EDGE; run(300, 400);       /* PWR takes it */
-    assert(downs == 2 && ups == 1 && s_talk_down);
-    pmu_sts = PKEY_POS_EDGE; run(400, 500);       /* PWR let go, KEY3 still held */
-    assert(downs == 2 && ups == 2 && !s_talk_down);
-    pin_level[1] = 1; run(500, 700);              /* KEY3 let go: nothing */
-    assert(downs == 2 && ups == 2);
+    pmu_sts = PKEY_NEG_EDGE; run(300, 400);       /* PWR is power: it takes no turn */
+    assert(downs == 1 && ups == 0 && s_talk_down);
+    pmu_sts = PKEY_POS_EDGE; run(400, 500);       /* PWR let go: KEY3 still holds talk */
+    assert(downs == 1 && ups == 0 && s_talk_down);
+    pin_level[1] = 1; run(500, 700);              /* KEY3 let go ends its own turn */
+    assert(downs == 1 && ups == 1 && !s_talk_down);
     per_pin = false;
 }
 
 /* Two controls that both talk, one held from before the prompt (a talk turn): a fresh press of the other confirms it,
  * counted from its own key, and the held turn ends. The Cardputer ADV: GO held, then Space; Space held, then GO; and
- * a talk key held never hides a fresh Enter. The S3 2.16: KEY3 held, then PWR (the PMU's latch). A key held beside
- * the screen's microphone (a touch board): a fresh touch on it. */
+ * a talk key held never hides a fresh Enter. The S3 2.16: PWR is the power key, not a second talk control — KEY3 held,
+ * then PWR confirms nothing and KEY3 keeps talk. A key held beside the screen's microphone (a touch board): a fresh
+ * touch on it. */
 static void talk_handoff(void) {
     cp_reset();
     pin_level[1] = 0; kb_run(5);                  /* GO held: a talk turn */
@@ -2998,9 +2994,9 @@ static void talk_handoff(void) {
     assert(downs == 1);
     prompt(1000);
     run(1000, 1100);
-    pmu_sts = PKEY_NEG_EDGE;                      /* PWR pressed after the prompt, still held */
+    pmu_sts = PKEY_NEG_EDGE;                      /* PWR pressed after the prompt: power, not a talk control */
     run(1100, 1200);
-    assert(confirms == 1 && !pending && ups == 1);
+    assert(!confirms && pending && downs == 1 && ups == 0 && s_talk_down);   /* PWR confirms nothing; KEY3 keeps talk */
     per_pin = false;
 
     reset();
@@ -5355,7 +5351,7 @@ class PairingFreshPress(unittest.TestCase):
     def test_gt911_nothing_new_after_a_failed_read_is_no_reading_so_a_held_press_ends(self):
         self.run_case("sticky_same_after_failure")
 
-    def test_s3_216_pwr_click_between_pmu_reads_is_a_tap(self):
+    def test_s3_216_pwr_click_between_pmu_reads_is_power_not_talk(self):
         self.run_case("s216_click")
 
     def test_s3_216_key3_and_pwr_edges_in_one_poll_leave_no_turn_down_and_count_from_their_own_keys(self):

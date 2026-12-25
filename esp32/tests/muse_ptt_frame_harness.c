@@ -72,6 +72,7 @@ bool muse_voice_in_call(void) { return in_call; }
 bool muse_voice_reply_waiting(void) { return reply_waiting; }
 muse_voice_view_t muse_voice_call_view(void) { return view; }
 void muse_pixel_render(const muse_pose_t *pose) { rendered=*pose; }
+static void avatar_gate_apply(void) {}   /* the production frame tick's avatar gate (muse_ui.c) */
 
 /* The test runner copies the complete production frame_tick function here. */
 #include "muse_ptt_frame.inc"

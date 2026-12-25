@@ -61,7 +61,8 @@
 #include "muse_input.h"
 #include "muse_chat.h"
 #include "muse_console.h"
-#include "muse_lang.h"
+#include "muse_ui_scale.h"
+#include "muse_settings_product.h"
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_menu.h"
@@ -106,6 +107,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_wifi.h"
+#include "muse_wifi_icon.h"
 #include "muse_voice.h"
 #if CONFIG_MUSE_SCREEN_ROTATION
 #include "muse_rotation.h"
@@ -118,6 +120,12 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_voice_call.h"
 #endif
 #include "muse_volume_swipe.h"
+#if CONFIG_MUSE_CONTROL_UI
+#include "muse_control_ui.h"
+#endif
+#if CONFIG_MUSE_STATUS_BAR
+#include "muse_status_bar.h"
+#endif
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
 #endif
@@ -146,6 +154,7 @@ static const char *TAG = "muse_ui";
 #define CAPTION_BOTTOM 193      /* 24 px two-line band's bottom, clear of the bottom key hint */
 #else
 #define CAPTION_W 256           /* 16 columns of unscii_16, the width reply captions wrap to */
+#define CAPTION_FIT_W 160       /* widest single line the standby bottom row survives on a round panel (upstream #494) */
 #define CAPTION_LINE_SPACE 2
 #define CAPTION_BOTTOM 179      /* a 466 px circle's; fine for rectangles */
 #endif
@@ -163,25 +172,43 @@ static const char *TAG = "muse_ui";
 #define VOLUME_HINT_HOLD_MS 450
 #define VOLUME_HINT_FADE_MS 250
 
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+#define COLOR_DIM MUSE_UI_COL_DIM
+#define COLOR_CAPTION MUSE_UI_COL_TEXT
+#define COLOR_RING_BG MUSE_UI_COL_BG
+#define COLOR_METER_OFF MUSE_UI_COL_TRACK
+#define COLOR_ACCENT MUSE_UI_COL_ACCENT
+#define COLOR_LIT MUSE_UI_COL_TEXT
+#else
 #define COLOR_DIM 0x8b84a8
 #define COLOR_CAPTION 0xd8d2ff
 #define COLOR_RING_BG 0x140f22
 #define COLOR_METER_OFF 0x1d1733
 #define COLOR_ACCENT 0xa77dff
+#define COLOR_LIT 0xf2efff
+#endif
 #define COLOR_DOT_OFF 0x464646   /* white on, #464646 off */
 #define COLOR_DOT_ON 0xffffff
-#define COLOR_LIT 0xf2efff
 #define COLOR_APPROVAL 0x3fe0d0     /* Muse waits for the owner's OK: unlike busy's amber working accent */
 #define COLOR_NO_CREDITS 0xff6e6e
 #define SETTINGS_TICK_S 0.25f
 #define MENU_IDLE_CLOSE_MS 30000   /* an idle menu closes after 30 s */
 #define STUCK_PRESS_MS 60000       /* a touch held this long stops counting as activity */
 
-/* Text on 128 px screens, as in the button menu (muse_menu.c). */
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+#define FACE_FINE MUSE_UI_FONT_AUX
+#define FACE_TINY MUSE_UI_FONT_AUX
+#define FACE_CAPTION MUSE_UI_FONT_AUX
+#define FONT_COMPACT MUSE_UI_FONT_AUX
+#else
+#define FACE_FINE (&lv_font_montserrat_14)
+#define FACE_TINY (&lv_font_unscii_8)
+#define FACE_CAPTION (&lv_font_unscii_16)
 #if LV_FONT_MONTSERRAT_12
 #define FONT_COMPACT (&lv_font_montserrat_12)
 #else
-#define FONT_COMPACT (&lv_font_montserrat_14)
+#define FONT_COMPACT FACE_FINE
+#endif
 #endif
 
 /*
@@ -209,7 +236,7 @@ static bool s_note_listening;   /* a toggled note is recording: keep its face up
 /* True while the face tile is the visible tile. Updated in the LVGL task;
  * read from any task (single word, benign if briefly stale). */
 static volatile bool s_face_active = true;
-static lv_obj_t *s_face;
+static lv_obj_t *s_face, *s_settings;
 
 static void update_tileview_swipe(void)
 {
@@ -226,6 +253,16 @@ static void update_tileview_swipe(void)
 static void tile_changed_cb(lv_event_t *e)
 {
     lv_obj_t *tv = lv_event_get_target(e);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    /* The right tile is a swipe target. Return to the face before opening
+     * the same overlay as the control bar, so Close has one destination. */
+    if (lv_tileview_get_tile_active(tv) == s_settings && !muse_settings_ui_in_subpage()) {
+        lv_tileview_set_tile(tv, s_face, LV_ANIM_OFF);
+        if (!muse_ui_card_shown() && !muse_passcode_ui_locked_face() && !muse_passcode_ui_covering()) {
+            muse_settings_product_show();
+        }
+    }
+#endif
     s_face_active = (lv_tileview_get_tile_active(tv) == s_face);
 #if CONFIG_MUSE_LATEST_REPLY
     muse_latest_reply_set_visible(lv_tileview_get_tile_active(tv) == muse_latest_reply_tile());
@@ -263,7 +300,7 @@ bool muse_ui_volume_swiping(void)
 {
     return s_volume_swiping;
 }
-static lv_obj_t *s_settings;
+
 static lv_obj_t *s_status;     /* the Status page, one swipe right of the home */
 /* Page dots, at most: the latest reply (CONFIG_MUSE_LATEST_REPLY), Status
  * (the v1.0 home), the face or home, Settings; s_ndots of them are made. */
@@ -279,6 +316,9 @@ static const bool s_home = false;   /* the v1.0 home: builds with BLE gadget aud
 #endif
 static muse_home_geom_t s_hg;
 static lv_obj_t *s_wifi_icon;
+#if CONFIG_MUSE_STATUS_BAR
+static lv_obj_t *s_wifi_slash;   /* the offline diagonal over the Wi-Fi glyph */
+#endif
 static lv_obj_t *s_ble_icon;
 static lv_obj_t *s_mute_icon;   /* the compact faces' top row says a muted speaker too */
 static lv_obj_t *s_cover;
@@ -286,6 +326,7 @@ static lv_obj_t *s_cover;
 static lv_obj_t *s_flash;   /* white veil that blinks when a reply arrives */
 #endif
 static bool s_mic_ring_ready;   /* muse_mic_ring.h: painted at flush (on_flush_start) */
+static uint16_t s_ring_color = MUSE_MIC_RING_RGB565;   /* full red; the listening pulse dims it */
 
 /*
  * The mic ring, the fast way: its
@@ -300,10 +341,10 @@ static void ring_fill(uint8_t *row, int x, int w, int a, int b, bool swapped)
 {
     if (a < x) a = x;
     if (b > x + w) b = x + w;
-    uint16_t px = swapped ? (uint16_t)(MUSE_MIC_RING_RGB565 >> 8 | (MUSE_MIC_RING_RGB565 & 0xFF) << 8)
-                          : MUSE_MIC_RING_RGB565;
+    uint16_t px = swapped ? (uint16_t)(s_ring_color >> 8 | (s_ring_color & 0xFF) << 8)
+                          : s_ring_color;
     uint16_t *p = (uint16_t *)(void *)row + (a - x), *e = (uint16_t *)(void *)row + (b - x);
-    while (p < e) *p++ = px;   /* exactly 0xE1C7 on the panel */
+    while (p < e) *p++ = px;   /* the mic ring's current colour (full red, or the listening pulse) */
 }
 
 static void on_flush_start(lv_event_t *e)
@@ -692,6 +733,31 @@ static void set_pair_ok(pair_ok_t card)
     lv_obj_set_style_border_width(s_pair_code, on ? 2 : 0, 0);
     lv_obj_set_style_pad_hor(s_pair_code, on ? 14 : 0, 0);
     lv_obj_set_style_pad_ver(s_pair_code, on ? 4 : 0, 0);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    bool pair = card == PAIR_OK_SETUP;
+    lv_obj_set_style_bg_opa(s_pair_code, pair ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_color(s_pair_code, lv_color_hex(MUSE_UI_COL_ACCENT), 0);
+    lv_obj_set_style_text_color(s_pair_code, lv_color_hex(pair ? MUSE_UI_COL_ON_ACCENT : COLOR_ACCENT), 0);
+    lv_obj_set_style_text_letter_space(s_pair_code, on ? 0 : 4, 0);
+    if (pair) {
+        lv_obj_set_ext_click_area(s_pair_code, 0);
+        lv_obj_set_style_pad_hor(s_pair_code, 28, 0);
+        lv_obj_set_style_pad_ver(s_pair_code, 10, 0);
+    }
+#endif
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
+    /* The update and power prompts reuse this card. */
+    bool setup = card == PAIR_OK_SETUP;
+    lv_obj_set_size(s_pair, setup ? 400 : 360, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_row(s_pair, setup ? 22 : 10, 0);
+    lv_obj_set_style_text_font(s_pair_title, muse_lang_montserrat(setup ? &lv_font_montserrat_28 : &lv_font_montserrat_20), 0);
+    lv_obj_set_style_text_font(s_pair_hint, muse_lang_montserrat(setup ? &lv_font_montserrat_20 : FACE_FINE), 0);
+    lv_obj_set_width(s_pair_code, setup ? 300 : LV_SIZE_CONTENT);
+    if (setup) {
+        lv_obj_set_ext_click_area(s_pair_code, 0);
+        lv_obj_set_style_pad_ver(s_pair_code, 32, 0);
+    }
+#endif
 }
 static lv_obj_t *s_upd_bar;   /* the update's bar, made at the first update (none before) */
 static lv_obj_t *s_canvas;
@@ -730,6 +796,7 @@ static lv_obj_t *s_state_lbl;
 static lv_obj_t *s_name_lbl;    /* this gadget's own name, to tell it from the next one */
 static lv_obj_t *s_power_lbl;
 static lv_obj_t *s_caption_lbl;
+static int s_caption_fit_w;   /* the standby caption's design width (build_screen); 0 where it has no line of its own */
 static lv_obj_t *s_reply_lbl;   /* full layout: the reply's page while answering */
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
 static lv_obj_t *s_review_position;
@@ -784,14 +851,48 @@ static bool face_bg_up(void)
     return s_face_bg_buf && !s_face_bg_reply;
 }
 
+/* Avatar gate (product seam, muse_ui.h): "Show avatar" off hides the face's
+ * avatar. NULL gate keeps upstream. Read on the LVGL task only. */
+static bool (*s_avatar_gate)(void);
+static bool s_avatar_gate_on = true;   /* last applied gate state */
+
+static bool avatar_enabled(void)
+{
+    return !s_avatar_gate || s_avatar_gate();
+}
+
+void muse_ui_set_avatar_gate(bool (*enabled)(void))
+{
+    s_avatar_gate = enabled;
+}
+
 static void face_bg_visibility(void)
 {
     if (!s_face_bg || !s_canvas) {
         return;
     }
-    bool up = face_bg_up();
+    bool en = avatar_enabled();
+    bool up = face_bg_up() && en;
     lv_obj_set_flag(s_face_bg, LV_OBJ_FLAG_HIDDEN, !up);
-    lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, up);   /* the avatar is the face: no Pixel Muse */
+    lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, up || !en);   /* the avatar is the face: no Pixel Muse */
+}
+
+/* Re-assert the gate when it flips (the frame tick): face_bg_visibility and
+ * set_full_reply only write on their own transitions, so a runtime toggle
+ * needs its own refresh of both avatar widgets. */
+static void avatar_gate_apply(void)
+{
+    bool en = avatar_enabled();
+    if (en == s_avatar_gate_on) {
+        return;
+    }
+    s_avatar_gate_on = en;
+    face_bg_visibility();
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    if (s_canvas) {
+        lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, s_full_reply || !en);
+    }
+#endif
 }
 
 static float s_level;
@@ -832,6 +933,7 @@ typedef struct {
     int px, y;                /* Muse's size and centre */
     int cols, lines;          /* the reply's page */
     int w, h, top;            /* and where it goes */
+    int pitch;                /* line pitch the rolling tail fits to (font height + line space) */
     lv_text_align_t align;
     bool own_font;            /* font draws the reply's letters itself, not caption_font_for()'s */
     lv_obj_t *hides[4];       /* what it covers */
@@ -923,6 +1025,14 @@ static bool s_strip_behind[STRIPS];   /* once per open: the check walks the fram
 static muse_avatar_transform_t s_avatar_transform={1000,1000,0,MUSE_AVATAR_BILINEAR};
 static float s_avatar_reaction_start=-10.0f,s_avatar_last_happy;
 static uint32_t s_avatar_happy_seq;
+/* The crisp fallback still, with or without motion: shown whenever no clip
+ * frame or personal still is available (decoder admission, missing pack). */
+extern const uint16_t potato_pixels[] asm("_binary_potato_still_rgb565_start");
+static void release_still(const muse_avatar_image_t *image) { (void)image; }
+static const muse_avatar_image_t potato_still = {
+    .data = {potato_pixels, 192, 192}, .revision = UINT32_MAX, .release = release_still,
+};
+
 static uint32_t s_avatar_revision;
 static bool s_avatar_visible;
 #endif
@@ -940,20 +1050,6 @@ static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
     return LV_RESULT_OK;
 }
 
-#if CONFIG_MUSE_AVATAR_SYNC
-static const muse_avatar_image_t *display_personal_avatar(void)
-{
-#if CONFIG_MUSE_PIXEL_AVATAR
-    if (muse_pixel_avatar_local_source()) return NULL;
-#endif
-#if CONFIG_MUSE_AVATAR_ANIMATIONS
-    const muse_avatar_image_t *motion = muse_avatar_motion_acquire();
-    if (motion) return motion;
-#endif
-    return muse_avatar_acquire();
-}
-#endif
-
 /* LVGL holds its decoder lock around open and close. */
 static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc)
 {
@@ -966,7 +1062,12 @@ static lv_result_t muse_dec_open(lv_image_decoder_t *dec, lv_image_decoder_dsc_t
             s_strip_pixels[i] = muse_pixel_avatar_acquire();
             s_strip_pixel_pose[i] = s_pixel_pose;
 #endif
-            s_strip_images[i] = display_personal_avatar();
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+            s_strip_images[i] = muse_avatar_motion_acquire();
+            if (!s_strip_images[i])
+#endif
+                s_strip_images[i] = muse_avatar_acquire();
+            if (!s_strip_images[i]) s_strip_images[i] = &potato_still;
             s_strip_transform[i] = s_avatar_transform;
 #if MUSE_RING_BACKDROP
             s_strip_behind[i] = s_strip_images[i] && ring_behind_avatar(s_strip_images[i]);
@@ -1439,7 +1540,7 @@ static void build_button_icons(lv_obj_t *face)
     if (a->align == LV_ALIGN_DEFAULT) {
         return;
     }
-    s_aux_icon = make_label(face, s_small ? &lv_font_montserrat_14 : &lv_font_montserrat_28, COLOR_DIM);
+    s_aux_icon = make_label(face, s_small ? FACE_FINE : &lv_font_montserrat_28, COLOR_DIM);
     lv_label_set_text(s_aux_icon, muse_board->touch ? LV_SYMBOL_POWER : LV_SYMBOL_LIST);
     lv_obj_align(s_aux_icon, a->align, a->x, a->y);
 }
@@ -1570,7 +1671,7 @@ static const lv_font_t *caption_font(void)
 #elif CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
-        font = lv_font_unscii_16;
+        font = *FACE_CAPTION;
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -1590,7 +1691,7 @@ static const lv_font_t *caption_font(void)
     }
     return &font;
 #else
-    return &lv_font_unscii_16;
+    return FACE_CAPTION;
 #endif
 }
 
@@ -1598,7 +1699,7 @@ static const lv_font_t *caption_font(void)
  * there, 2 px apart with 2 px above and below. */
 static int caption_band_h(void)
 {
-    return 2 * lv_font_get_line_height(&lv_font_unscii_8) + 2 + 2 * 2;
+    return 2 * lv_font_get_line_height(FACE_TINY) + 2 + 2 * 2;
 }
 
 /* Where the small screen's band sits: full width along the bottom, above the
@@ -1667,7 +1768,7 @@ static void set_caption_font(const char *caption)
         return;
     }
 #endif
-    const lv_font_t *font = &lv_font_unscii_8;
+    const lv_font_t *font = FACE_TINY;
 #if CONFIG_MUSE_LATIN_FONT
     if (muse_text_has_latin(caption)) {
         font = &muse_font_latin_16;
@@ -1679,7 +1780,7 @@ static void set_caption_font(const char *caption)
     lv_obj_set_height(s_caption_lbl, caption_band_h());
     /* Replies are paged to fit; the firmware's own captions are whole, so an
      * accented one longer than the line rolls by rather than ending in dots. */
-    lv_label_set_long_mode(s_caption_lbl, font == &lv_font_unscii_8 ? LV_LABEL_LONG_MODE_DOTS
+    lv_label_set_long_mode(s_caption_lbl, font == FACE_TINY ? LV_LABEL_LONG_MODE_DOTS
                                                                     : LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
 }
 #endif
@@ -1820,8 +1921,10 @@ static int reply_glyph_px(uint32_t letter, uint32_t next)
 static const char *live_caption_tail(const char *text, const answer_layout_t *layout, const lv_font_t *font)
 {
     lv_point_t size;
+    int line_space = layout->pitch - lv_font_get_line_height(font);
+    if (line_space < 0) line_space = 0;
     for (;;) {
-        lv_text_get_size(&size, text, font, 0, CAPTION_LINE_SPACE,
+        lv_text_get_size(&size, text, font, 0, line_space,
                          layout->w / layout->scale, LV_TEXT_FLAG_NONE);
         if (size.y * layout->scale <= layout->h || !*text) return text;
         const char *next = text;
@@ -1854,9 +1957,13 @@ static void set_answer(int which)
             lv_obj_add_flag(l->hides[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    if (s_ring) lv_obj_add_flag(s_ring, LV_OBJ_FLAG_HIDDEN);
+#else
     if (!muse_board->round && s_ring) {
         lv_obj_set_flag(s_ring, LV_OBJ_FLAG_HIDDEN, l != NULL);   /* the reply runs past a rectangle's ring */
     }
+#endif
     if (s_home) {
         muse_home_set_hidden(l != NULL);
     }
@@ -1871,7 +1978,22 @@ static void set_answer(int which)
         lv_obj_align(s_reply_lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
         lv_obj_set_style_text_align(s_reply_lbl, l->align, 0);
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    /* A realtime call keeps the SDK coexistence: the avatar stays visible and
+     * eases to the heard layout's size while the reply rolls under it. A voice
+     * note keeps the full-page reading layout (avatar hidden). */
+    if (muse_voice_in_call()) {
+        lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, face_bg_up() || !avatar_enabled());
+        move_muse(l ? l->px : s_canvas_px, l ? l->y : s_big_y);
+        lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, l != NULL);   /* heard reply: status bar only on top */
+    } else {
+        lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, l || face_bg_up() || !avatar_enabled());
+        lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
+    }
+    if (s_speaker) lv_obj_set_flag(s_speaker, LV_OBJ_FLAG_HIDDEN, l != NULL);
+#else
     move_muse(l ? l->px : s_canvas_px, l ? l->y : s_big_y);
+#endif
     update_control_hints(muse_state_mode(NULL));
 }
 
@@ -2020,7 +2142,7 @@ static bool rim_under_reply(int i)
 }
 
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
-#define CALL_HINT_FONT (&lv_font_montserrat_14)
+#define CALL_HINT_FONT (FACE_FINE)
 
 /* A label's text as drawn: its widest line, from the capitals' top to the last line's bottom. */
 static lv_area_t text_area(lv_obj_t *l)
@@ -2291,13 +2413,27 @@ static void layout_read(int size)
 {
     static lv_font_t copies[4][2];
     static const lv_font_t *const SIZES[] = {
-        [MUSE_TEXT_XSMALL] = &lv_font_montserrat_14,
+        [MUSE_TEXT_XSMALL] = FACE_FINE,
         [MUSE_TEXT_SMALL] = &lv_font_montserrat_16,
         [MUSE_TEXT_MEDIUM] = &lv_font_montserrat_20,
         [MUSE_TEXT_LARGE] = &lv_font_montserrat_28,
     };
     answer_layout_t *l = &s_answers[ANSWER_READ];
     s_read_size = size;
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    bool round = muse_board->round;
+    l->font = muse_ui_font(MUSE_UI_FONT_BODY);
+    l->own_font = true;
+    l->scale = 1;
+    l->align = LV_TEXT_ALIGN_LEFT;
+    l->w = round ? 244 : s_w - 108;
+    l->lines = round ? 5 : 7;
+    l->cols = l->w / 16;
+    l->h = round ? 150 : 266;
+    l->top = (round ? 94 : 130) - s_h / 2;
+    l->pitch = round ? 30 : 38;
+    return;
+#endif
     l->own_font = size < MUSE_TEXT_XLARGE;
     if (l->own_font) {
         l->font = reply_font(SIZES[size], copies[size]);
@@ -2316,6 +2452,7 @@ static void layout_read(int size)
     int ring_in = s_ring_in, top = s_read_top;
     int cw = lv_font_get_glyph_width(l->font, 'M', ' ') * l->scale;
     int pitch = (lv_font_get_line_height(l->font) + CAPTION_LINE_SPACE) * l->scale;
+    l->pitch = pitch;
     set_reply_box(l, 4, 1, top, cw, pitch);
     /* The widest page isn't the biggest: a round screen narrows towards the bottom. */
     /* Keep read replies in a central column clear of dedicated rim hints:
@@ -2379,6 +2516,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
     cell = cell > MINI_CELL_PX ? cell : MINI_CELL_PX;
     l->font = font;
     l->scale = 1;
+    l->pitch = pitch;
     l->px = MUSE_PX_W * cell;
     l->y = s_big_y;
     l->align = LV_TEXT_ALIGN_CENTER;
@@ -2409,6 +2547,39 @@ static void build_answer(lv_obj_t *face, int ring_in)
         l->y -= art_bottom + 6 - l->top;   /* no room under Muse: it moves up */
     }
 
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    /* Product heard layout for the realtime call (call-ui mockups 2026-12-22):
+     * a shrunk avatar over a three-line rolling tail. 480: 256 px avatar +
+     * 3x20 px lines; 360 round: 160 px + 3x16 px, inside the round safe area.
+     * The top >= art_bottom + 6 guard keeps the caption off the avatar. */
+    {
+        answer_layout_t *hl = &s_answers[ANSWER_HEARD];
+        bool round = muse_board->round;
+        hl->font = round ? caption_font() : muse_ui_font(MUSE_UI_FONT_BODY);
+        hl->own_font = true;
+        hl->scale = 1;
+        hl->align = LV_TEXT_ALIGN_CENTER;
+        hl->px = round ? 160 : 256;
+        hl->y = round ? -62 : -74;
+        int hpitch = round ? 26 : 30;
+        hl->pitch = hpitch;
+        int hw = round ? 244 : s_w - 88;
+        int hcw = lv_font_get_glyph_width(hl->font, 'M', ' ');
+        int htop = round ? 42 : 90;   /* offsets from centre (the mockups) */
+        int hart_bottom = hl->y + hl->px / 2 - ART_BLANK_ROWS * (hl->px / MUSE_PX_W);
+        if (htop < hart_bottom + 6) htop = hart_bottom + 6;
+        int hh = 3 * hpitch - CAPTION_LINE_SPACE;
+        if (round) {   /* the bottom corners stay inside the mic-ring safe chord */
+            int r = s_w / 2 - muse_mic_ring_width(s_w, s_h) - 2;
+            int dy = htop + hh;
+            int half = dy < r ? (int)sqrtf((float)(r * r - dy * dy)) : 0;
+            if (2 * half < hw) hw = 2 * half;
+        }
+        set_reply_box(hl, hw / hcw, 3, htop, hcw, hpitch);
+        hl->w = hw;
+    }
+#endif
+
     s_ring_in = ring_in;
     l = &s_answers[ANSWER_READ];
     int status_bottom = (muse_board->rim_controls ? 40 : 20 + s_dy) + 16 - s_h / 2;
@@ -2429,7 +2600,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
     lv_obj_remove_flag(s_reply_lbl, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
-    s_review_position = make_label(face, &lv_font_unscii_8, COLOR_DIM);
+    s_review_position = make_label(face, FACE_TINY, COLOR_DIM);
     lv_obj_align(s_review_position, LV_ALIGN_BOTTOM_MID, 0, -30);
     lv_obj_add_flag(s_review_position, LV_OBJ_FLAG_HIDDEN);
 #endif
@@ -2560,8 +2731,8 @@ static int full_rows(const lv_font_t *font, int space)
 static void apply_text_size(void)
 {
     static const lv_font_t *const SIZES[] = {
-        [MUSE_TEXT_XSMALL] = &lv_font_unscii_8,
-        [MUSE_TEXT_SMALL] = &lv_font_montserrat_14,
+        [MUSE_TEXT_XSMALL] = FACE_TINY,
+        [MUSE_TEXT_SMALL] = FACE_FINE,
         [MUSE_TEXT_MEDIUM] = &lv_font_montserrat_16,
         [MUSE_TEXT_LARGE] = &lv_font_montserrat_20,
         [MUSE_TEXT_XLARGE] = &lv_font_montserrat_28,
@@ -2577,7 +2748,7 @@ static void apply_text_size(void)
         lines = 1;   /* the columns below divide by it */
     }
     int cols;
-    if (s_full_font == &lv_font_unscii_8) {
+    if (s_full_font == FACE_TINY) {
         cols = (s_w - 6) / 8;
         /* A third of the caption spare for characters wider than a byte. */
         while (lines > 1 && (cols + 1) * lines > MUSE_CAPTION_MAX * 2 / 3) {
@@ -2620,6 +2791,11 @@ static void apply_text_size(void)
  * paging, Settings, images and the wake cover keep their own touch handling. */
 static bool volume_swipe_allowed(void)
 {
+#if CONFIG_MUSE_CONTROL_UI
+    /* The product gesture layer owns the vertical drag (SPEC §6.1: edge band,
+     * playback only); the baseline full-screen drag stands down while it's up. */
+    if (muse_control_ui_owns_volume()) return false;
+#endif
     if (!muse_board->audio_init || !s_face_active || !s_swipe_enabled ||
         s_touch_talk_down || muse_state_asleep() || muse_menu_is_open() ||
         s_image_dsc.data || !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) ||
@@ -2881,6 +3057,10 @@ static void build_screen(void)
     int meter_y = cap_top - 6 - METER_SEG_PX / 2;
     int art_bottom = meter_y - METER_SEG_PX / 2 - 4;
     s_big_y = s_small ? 0 : art_bottom - (s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W));
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    s_big_y = muse_board->round ? -28 : -34;
+    if (s_ring) lv_obj_add_flag(s_ring, LV_OBJ_FLAG_HIDDEN);
+#endif
     if (s_home) {
         s_big_y = s_hg.muse_y;
     }
@@ -2921,28 +3101,65 @@ static void build_screen(void)
 
     /* Status line: connectivity icons + power. */
     lv_obj_t *status = lv_obj_create(face);
+#if CONFIG_MUSE_STATUS_BAR
+    lv_obj_set_parent(status, lv_layer_top());
+    lv_obj_remove_flag(status, LV_OBJ_FLAG_CLICKABLE);
+#endif
     lv_obj_remove_style_all(status);
     lv_obj_remove_flag(status, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(status, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(status, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(status, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
+    lv_obj_set_style_pad_column(status, s_small || muse_board->round ? 4 : 8, 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 20 + s_dy);
-    s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, &lv_font_montserrat_14, COLOR_DIM) : NULL;
-    s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
-    s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#if CONFIG_MUSE_STATUS_BAR
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->round ? 20 : 12);
+#endif
+    s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, FACE_FINE, COLOR_DIM) : NULL;
+#if CONFIG_MUSE_STATUS_BAR
+    if (s_mute_icon) {
+        lv_obj_add_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN);   /* only muted / playing earns the slot */
+    }
+    /* Offline reads as a slashed Wi-Fi glyph: the label plus a corner-to-
+     * corner line in a fixed box (the symbol font has no Wi-Fi-off glyph). */
+    lv_obj_t *wifi_box = lv_obj_create(status);
+    lv_obj_remove_style_all(wifi_box);
+    lv_obj_remove_flag(wifi_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_point_t wifi_sz;
+    lv_text_get_size(&wifi_sz, LV_SYMBOL_WIFI, FACE_FINE, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_obj_set_size(wifi_box, wifi_sz.x, wifi_sz.y);
+    s_wifi_icon = make_label(wifi_box, FACE_FINE, COLOR_DIM);
+    lv_obj_center(s_wifi_icon);
+    static lv_point_precise_t slash_pts[2];
+    slash_pts[0] = (lv_point_precise_t){ 0, wifi_sz.y - 1 };
+    slash_pts[1] = (lv_point_precise_t){ wifi_sz.x - 1, 0 };
+    s_wifi_slash = lv_line_create(wifi_box);
+    lv_line_set_points(s_wifi_slash, slash_pts, 2);
+    lv_obj_set_style_line_width(s_wifi_slash, 2, 0);
+    lv_obj_set_style_line_rounded(s_wifi_slash, true, 0);
+    lv_obj_set_pos(s_wifi_slash, 0, 0);
+    lv_obj_add_flag(s_wifi_slash, LV_OBJ_FLAG_HIDDEN);
+#else
+    s_wifi_icon = make_label(status, FACE_FINE, COLOR_DIM);
+#endif
+    s_ble_icon = make_label(status, FACE_FINE, COLOR_DIM);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     /* Whenever the wake word is on, so it's never listening unseen. */
     s_listen_icon = make_mic(status, s_small ? 10 : 14);
     lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
 #endif
-    s_power_lbl = make_label(status, &lv_font_unscii_8, COLOR_DIM);
+    s_power_lbl = make_label(status, FACE_TINY, COLOR_DIM);
+#if CONFIG_MUSE_STATUS_BAR
+    lv_obj_add_flag(s_power_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_ble_icon, LV_OBJ_FLAG_HIDDEN);
+    muse_status_bar_attach(status);   /* battery icon + wall clock (P1-T11, FR-14) */
+#endif
     lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, s_home);   /* the home's battery stands in */
 
     /* The compact layout leaves the state to the avatar and the caption,
      * unless the screen is tall enough to fit it in small type above Muse. */
     /* Sentence case in the UI font; the compact layout keeps its 8 px cell. */
-    s_state_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20, 0xffffff);
+    s_state_lbl = make_label(face, s_small ? FACE_TINY : &lv_font_montserrat_20, 0xffffff);
     lv_obj_set_style_text_letter_space(s_state_lbl, s_small ? 1 : 0, 0);
     lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 64 : s_small ? 22 : 40 + s_dy);
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
@@ -2951,10 +3168,10 @@ static void build_screen(void)
      * more than one on the bench, the screen says which one to pick in the
      * Muse app. update_chrome() fills it in, shortens it to the hex tail on a
      * screen too narrow for the whole thing, and empties it once paired. */
-    s_name_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_unscii_16, COLOR_DIM);
+    s_name_lbl = make_label(face, s_small ? FACE_TINY : FACE_CAPTION, COLOR_DIM);
     /* Under the state, which a small screen draws in unscii-8 or, with accented
      * letters, the caption font's 16 px (update_status). */
-    int state_h = lv_font_get_line_height(muse_lang_label_font(muse_lang_status("READY"), &lv_font_unscii_8));
+    int state_h = lv_font_get_line_height(muse_lang_label_font(muse_lang_status("READY"), FACE_TINY));
     int name_y = muse_board->rim_controls ? 88 : s_small ? 24 + state_h : 60 + s_dy;
 #if CONFIG_MUSE_CJK_FONT_24
     if (!muse_board->rim_controls && !s_small) {
@@ -2966,7 +3183,7 @@ static void build_screen(void)
     if (muse_board->rim_controls) {
         /* Safe chord below the round panel's top, not the full 466 px width, and clear of the rim icons on the rows
          * each line's text takes (the state's Montserrat 20 runs below its box). */
-        int line_h = lv_font_get_line_height(&lv_font_unscii_16);
+        int line_h = lv_font_get_line_height(FACE_CAPTION);
         int text_h = lv_font_get_line_height(lv_obj_get_style_text_font(s_state_lbl, 0));
         lv_obj_set_size(s_state_lbl, rim_line_w(280, 64, 64 + (text_h > line_h ? text_h : line_h) - 1), line_h);
         lv_obj_set_size(s_name_lbl, rim_line_w(280, 88, 88 + line_h - 1), line_h);
@@ -2992,7 +3209,7 @@ static void build_screen(void)
                           : muse_board->rim_controls ? 84 : s_small ? 30 : 56 + s_dy, s_small);
 #endif
 
-    s_caption_lbl = make_label(face, font_pick(caption_font(), &lv_font_unscii_8), COLOR_CAPTION);
+    s_caption_lbl = make_label(face, font_pick(caption_font(), FACE_TINY), COLOR_CAPTION);
 #if CONFIG_MUSE_EMOJI
     if (!s_small) {
         /* Captions and replies here are in caption_font(), which draws the
@@ -3089,7 +3306,18 @@ static void build_screen(void)
         return;
     }
     /* Fixed height: a longer caption ends in dots rather than growing into the ring. */
-    lv_obj_set_size(s_caption_lbl, rim_line_w(CAPTION_W, s_h / 2 + cap_top, s_h / 2 + cap_top + cap_h - 1), cap_h);
+    s_caption_fit_w = rim_line_w(CAPTION_W, s_h / 2 + cap_top, s_h / 2 + cap_top + cap_h - 1);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    s_caption_fit_w = muse_board->round ? 224 : s_w - 88;
+    cap_h = muse_board->round ? 26 : 30;   /* one line: #494 scales the standby caption to fit */
+    /* Clear the full avatar's art bottom and leave room for the level meter
+     * between them: fixes the caption-over-avatar overlap (22 px @480 /
+     * 19 px @360) and the meter landing inside the caption box. */
+    int full_art_bottom = s_big_y + s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W);
+    cap_top = full_art_bottom + 6 + METER_SEG_PX + 6;
+    meter_y = cap_top - 6 - METER_SEG_PX / 2;   /* from the product cap_top, not the upstream one */
+#endif
+    lv_obj_set_size(s_caption_lbl, s_caption_fit_w, cap_h);
     lv_obj_set_style_text_line_space(s_caption_lbl, CAPTION_LINE_SPACE, 0);
     lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_align(s_caption_lbl, LV_ALIGN_CENTER, 0, cap_top + cap_h / 2);
@@ -3748,8 +3976,8 @@ static void build_overlays(void)
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
         /* During a push-to-talk call: what yellow does now, and that blue
          * hangs up, each beside its rim icon (place_call_hint). */
-        s_talk_hint_lbl = make_label(scr, &lv_font_montserrat_14, 0xffdc55);
-        s_end_hint_lbl = make_label(scr, &lv_font_montserrat_14, 0x70baff);
+        s_talk_hint_lbl = make_label(scr, FACE_FINE, 0xffdc55);
+        s_end_hint_lbl = make_label(scr, FACE_FINE, 0x70baff);
         lv_obj_set_style_text_align(s_talk_hint_lbl, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_align(s_end_hint_lbl, LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(s_end_hint_lbl, "End call");
@@ -3793,7 +4021,7 @@ static void build_overlays(void)
     lv_obj_remove_flag(s_notify_msg, LV_OBJ_FLAG_CLICKABLE);
     lv_label_set_text(s_notify_msg, "");
 
-    s_notify_footer = make_label(s_notify_card, font_pick(&lv_font_montserrat_14, FONT_COMPACT), COLOR_DIM);
+    s_notify_footer = make_label(s_notify_card, font_pick(FACE_FINE, FONT_COMPACT), COLOR_DIM);
     lv_obj_remove_flag(s_notify_footer, LV_OBJ_FLAG_CLICKABLE);
     lv_label_set_text(s_notify_footer, "Tap to dismiss");
 #endif
@@ -3827,6 +4055,11 @@ static void build_overlays(void)
     muse_theme_set_style_bg_color(s_pair, lv_color_hex(0x1a1530), 0);
     muse_theme_set_style_border_color(s_pair, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_set_style_border_width(s_pair, 2, 0);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    lv_obj_set_size(s_pair, muse_board->round ? 284 : 360, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(s_pair, lv_color_hex(MUSE_UI_COL_CARD), 0);
+    lv_obj_set_style_border_width(s_pair, 0, 0);
+#endif
     lv_obj_remove_flag(s_pair, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_pair, LV_OBJ_FLAG_HIDDEN);
     s_pair_title = make_label(s_pair, muse_lang_montserrat(font_pick(&lv_font_montserrat_20, FONT_COMPACT)), COLOR_LIT);
@@ -3835,13 +4068,16 @@ static void build_overlays(void)
                              COLOR_ACCENT);
     lv_obj_set_style_text_letter_space(s_pair_code, s_small ? 2 : 6, 0);
     lv_obj_set_style_radius(s_pair_code, 8, 0);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    lv_obj_set_style_radius(s_pair_code, LV_RADIUS_CIRCLE, 0);
+#endif
     muse_theme_set_style_border_color(s_pair_code, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_set_style_border_width(s_pair_code, 0, 0);
     lv_obj_remove_flag(s_pair_code, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(s_pair_code, on_pair_ok, LV_EVENT_PRESS_LOST, NULL);
-    s_pair_hint = make_label(s_pair, font_pick(&lv_font_montserrat_14, FONT_COMPACT), COLOR_DIM);
+    s_pair_hint = make_label(s_pair, font_pick(FACE_FINE, FONT_COMPACT), COLOR_DIM);
     lv_obj_set_style_text_font(s_pair_hint, muse_lang_montserrat(lv_obj_get_style_text_font(s_pair_hint, 0)), 0);   /* and the UI language's letters */
     lv_label_set_text(s_pair_hint, muse_lang_menu(s_small ? "Enter on phone" : "Enter it on your phone"));
     /* Wraps: "bottom right button" is wider than the AIPI's card. */
@@ -3915,6 +4151,15 @@ static atomic_int s_app_brightness;   /* an app's own, 0 for the person's settin
 
 static void apply_brightness(int pct)
 {
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216 || CONFIG_MUSE_BOARD_AIDOL_P4
+    /* Limit panel load without changing the saved brightness or waking a dark panel. */
+    if (pct > 20) {
+        muse_power_t power = muse_state_power();
+        if (!power.unknown && !power.usb && power.battery_pct >= 0 && power.battery_pct <= 5) {
+            pct = 20;
+        }
+    }
+#endif
     if (pct != s_brightness) {
         muse_board->set_brightness(pct);
         s_brightness = pct;
@@ -4026,6 +4271,193 @@ static void update_card_wake(void)
 #endif
 }
 
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_BUILTIN_MOTION
+/* Lives inside the face, below all prompts and the sleep cover. The image
+ * borrows one immutable decoder frame. No extra framebuffer or timer. */
+static struct {
+    lv_obj_t *root, *hero, *dot[3], *check, *title, *hint, *name, *language;
+    const muse_avatar_image_t *frame;
+    lv_image_dsc_t image;
+    uint32_t started, ready, last;
+    bool connecting, success;
+} setup;
+
+static void setup_gesture(lv_event_t *e)
+{
+    lv_indev_t *in = lv_indev_active();
+    if (!in || lv_indev_get_gesture_dir(in) != LV_DIR_LEFT || muse_ui_card_shown() ||
+        muse_passcode_ui_locked_face() || muse_ui_dark() || muse_link_state() != MUSE_LINK_UNPAIRED) return;
+    lv_event_stop_bubbling(e);
+    lv_indev_wait_release(in);
+    muse_settings_product_show();
+    ESP_LOGI(TAG, "setup: left swipe to settings");
+}
+
+static void setup_language(lv_event_t *e)
+{
+    (void)e;
+    if (muse_ui_card_shown() || muse_link_state() == MUSE_LINK_CONFIRM || muse_ui_dark()) return;
+    muse_lang_t lang = muse_lang_is_zh() ? MUSE_LANG_EN : MUSE_LANG_ZH;
+    muse_settings_set_product_u8("ui_lang", lang);
+    muse_lang_set(lang);
+    ESP_LOGI(TAG, "setup language: %s", muse_lang_is_zh() ? "zh" : "en");
+    s_next_settings_tick = 0;
+}
+
+static lv_obj_t *setup_shape(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(o, w, h);
+    lv_obj_align(o, LV_ALIGN_CENTER, x, y);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, 10, 0);
+    return o;
+}
+
+static void setup_build(void)
+{
+    bool r = muse_board->round;
+    int y = r ? -52 : -70;
+    setup.root = setup_shape(s_face, 0, 0, s_w, s_h, MUSE_UI_COL_BG);
+    lv_obj_set_style_radius(setup.root, 0, 0);
+    lv_obj_add_flag(setup.root, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(setup.root, LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(setup.root, setup_gesture, LV_EVENT_GESTURE, NULL);
+    setup.hero = lv_image_create(setup.root);
+    lv_obj_t *phone = setup_shape(setup.root, r ? -92 : -132, y, r ? 32 : 46, r ? 54 : 80, MUSE_UI_COL_CARD);
+    lv_obj_set_style_border_width(phone, 2, 0);
+    lv_obj_set_style_border_color(phone, lv_color_hex(COLOR_DIM), 0);
+    setup_shape(phone, 0, r ? -21 : -33, 10, 2, COLOR_DIM);
+    setup_shape(phone, 0, r ? 21 : 33, 16, 2, COLOR_DIM);
+    int x = r ? -59 : -92;
+    for (int i = 0; i < 3; i++) {
+        setup.dot[i] = setup_shape(setup.root, x + (i - 1) * (r ? 9 : 12), y, 6, 6, MUSE_UI_COL_TRACK);
+    }
+    setup.check = make_label(setup.root, MUSE_UI_FONT_BODY, COLOR_ACCENT);
+    lv_label_set_text(setup.check, LV_SYMBOL_OK);
+    lv_obj_align(setup.check, LV_ALIGN_CENTER, x, y);
+    setup.title = make_label(setup.root, muse_ui_font(r ? MUSE_UI_FONT_BODY : MUSE_UI_FONT_TITLE), COLOR_LIT);
+    setup.hint = make_label(setup.root, muse_ui_font(r ? MUSE_UI_FONT_AUX : MUSE_UI_FONT_BODY), COLOR_DIM);
+    setup.name = make_label(setup.root, MUSE_UI_FONT_TITLE, COLOR_ACCENT);
+    lv_obj_align(setup.title, LV_ALIGN_CENTER, 0, r ? 39 : 65);
+    lv_obj_align(setup.hint, LV_ALIGN_CENTER, 0, r ? 69 : 105);
+    lv_obj_align(setup.name, LV_ALIGN_CENTER, 0, r ? 100 : 145);
+    setup.language = make_label(setup.root, muse_ui_font(r ? MUSE_UI_FONT_AUX : MUSE_UI_FONT_BODY), COLOR_DIM);
+    lv_obj_align(setup.language, LV_ALIGN_CENTER, 0, r ? 137 : 196);
+    lv_obj_set_size(setup.language, r ? 168 : 220, r ? 46 : 60);
+    lv_obj_set_style_text_align(setup.language, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(setup.language, r ? 11 : 15, 0);
+    lv_obj_set_style_bg_color(setup.language, lv_color_hex(MUSE_UI_COL_CARD), 0);
+    lv_obj_set_style_bg_opa(setup.language, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(setup.language, 22, 0);
+    lv_obj_set_style_text_color(setup.language, lv_color_hex(COLOR_ACCENT), 0);
+    lv_obj_add_flag(setup.language, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(setup.language, setup_language, LV_EVENT_CLICKED, NULL);
+    setup.started = lv_tick_get();
+}
+
+static void setup_text(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text)) lv_label_set_text(label, text);
+}
+
+static void setup_sync(const muse_ble_status_t *b, muse_wifi_state_t wifi)
+{
+    muse_link_state_t link = muse_link_state();
+    bool discover = link == MUSE_LINK_UNPAIRED && b->state == MUSE_BLE_ADVERTISING && b->name[0];
+    bool progress = link == MUSE_LINK_PAIRING || link == MUSE_LINK_CONFIRM ||
+                    (link == MUSE_LINK_UNPAIRED && b->state == MUSE_BLE_CONNECTED);
+    bool online = link == MUSE_LINK_ONLINE && wifi == MUSE_WIFI_CONNECTED;
+    if (!setup.root) {
+        if ((!discover && !progress) || !s_face || s_home || s_w < 360 || s_h < 360 || muse_link_token_stored()) return;
+        setup_build();
+    }
+    if (online && !setup.success) setup.ready = lv_tick_get();
+    setup.success = online;
+    if ((!discover && !progress && link != MUSE_LINK_CONNECTING && !online) ||
+        (online && lv_tick_elaps(setup.ready) >= 900) || muse_state_mode(NULL) == MUSE_MODE_LISTENING ||
+        (link == MUSE_LINK_CONNECTING && (wifi == MUSE_WIFI_FAILED || wifi == MUSE_WIFI_NOT_NEARBY))) {
+        lv_obj_delete(setup.root);
+        if (setup.frame) {
+            lv_image_cache_drop(&setup.image);
+            muse_avatar_release(setup.frame);
+        }
+        memset(&setup, 0, sizeof(setup));
+        return;
+    }
+    bool zh = muse_lang_is_zh();
+    bool r = muse_board->round;
+    if (setup.connecting != !discover) setup.started = lv_tick_get();
+    setup.connecting = !discover;
+    for (int i = 0; i < 3; i++) lv_obj_set_flag(setup.dot[i], LV_OBJ_FLAG_HIDDEN, online);
+    lv_obj_set_flag(setup.check, LV_OBJ_FLAG_HIDDEN, !online);
+    const char *title = discover ? (zh ? "打开手机上的 Muse" : "Open the Muse app") :
+                        online ? muse_lang_status("Ready") : muse_lang_status("Connecting");
+    const char *hint = discover ? (zh ? "设置 > 设备 > 添加设备" : "Settings > Devices > Add device") :
+                       progress ? (zh ? "请在手机上继续" : "Continue in Muse") : "";
+    setup_text(setup.title, title);
+    setup_text(setup.hint, hint);
+    if (discover && strcmp(b->name, lv_label_get_text(setup.name))) {
+        lv_point_t size;
+        lv_text_get_size(&size, b->name, MUSE_UI_FONT_TITLE, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        int width = r ? 248 : s_w - 48;
+        const lv_font_t *font = size.x <= width ? MUSE_UI_FONT_TITLE : MUSE_UI_FONT_BODY;
+        lv_text_get_size(&size, b->name, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_obj_set_style_text_font(setup.name, size.x <= width ? font : MUSE_UI_FONT_AUX, 0);
+    }
+    setup_text(setup.name, discover ? b->name : "");
+    setup_text(setup.language, zh ? "English" : "中文");
+    lv_obj_set_flag(setup.language, LV_OBJ_FLAG_HIDDEN, !discover);
+}
+
+static void setup_tick(void)
+{
+    if (muse_ui_card_shown() || muse_settings_product_shown() || muse_passcode_ui_covering()) return;
+#if CONFIG_MUSE_CONTROL_UI
+    if (muse_control_ui_shown()) return;
+#endif
+    if (!setup.success) {
+        muse_avatar_motion_tick(&(muse_pose_t){ .mode = MUSE_MODE_IDLE });
+        const muse_avatar_image_t *next = muse_avatar_motion_setup_idle();
+        if (!next) next = &potato_still;
+        if (next && next != setup.frame) {
+            const muse_avatar_image_t *old = setup.frame;
+            if (old) lv_image_cache_drop(&setup.image);
+            setup.frame = next;
+            const muse_avatar_pixels_t *p = &setup.frame->data;
+            setup.image = (lv_image_dsc_t){
+                .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                            .w = p->width, .h = p->height, .stride = p->width * 2 },
+                .data_size = p->width * p->height * 2, .data = (const uint8_t *)p->pixels,
+            };
+            lv_image_set_src(setup.hero, &setup.image);
+            bool r = muse_board->round;
+            lv_image_set_scale(setup.hero, (r ? 158 : 238) * 256 / p->width);
+            lv_obj_align(setup.hero, LV_ALIGN_CENTER, r ? 34 : 46, r ? -55 : -82);
+            lv_obj_invalidate(setup.hero);
+            if (next->revision != UINT32_MAX) muse_avatar_motion_seen(next->revision);
+            muse_avatar_release(old);
+        } else {
+            muse_avatar_release(next);
+        }
+    }
+    if (setup.success || lv_tick_elaps(setup.last) < 100) return;
+    setup.last = lv_tick_get();
+    uint32_t ms = lv_tick_elaps(setup.started);
+    int step = (ms / 320) % 4;
+    int phase = abs((int)(ms % 2400) - 1200);
+    int mix = (1200 - phase) * 255 / 1200;
+    for (int i = 0; i < 3; i++) {
+        int strength = setup.connecting ? (i == LV_MIN(step, 2) ? 255 : 0) : (i == 1 ? mix : 0);
+        lv_color_t c = lv_color_mix(lv_color_hex(COLOR_ACCENT), lv_color_hex(MUSE_UI_COL_TRACK), strength);
+        if (!lv_color_eq(c, lv_obj_get_style_bg_color(setup.dot[i], 0))) lv_obj_set_style_bg_color(setup.dot[i], c, 0);
+    }
+}
+#endif
+
 static void update_chrome(float now)
 {
     muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
@@ -4064,6 +4496,12 @@ static void update_chrome(float now)
         }
         int face_x = lv_obj_get_x(s_face), scroll_x = lv_obj_get_scroll_x(s_tv);
         muse_settings_ui_tick(scroll_x > face_x);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        if (page && !muse_settings_ui_in_subpage()) {
+            lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+            if (!locked && !muse_ui_card_shown()) muse_settings_product_show();
+        }
+#endif
         if (s_home && s_status && scroll_x < face_x && scroll_x > lv_obj_get_x(s_status) - s_w) {
             muse_status_tick();
         }
@@ -4082,15 +4520,32 @@ static void update_chrome(float now)
     /* Joining, the icon blinks: the compact layout has no state label. */
     muse_wifi_status_t w;
     muse_wifi_status(&w);
+#if CONFIG_MUSE_STATUS_BAR
+    muse_wifi_icon_t wi = muse_wifi_icon_style(w.state);
+    const char *wifi = wi.glyph;
+    static uint32_t previous_wifi;
+    if (previous_wifi != wi.color) {
+        lv_obj_set_style_text_color(s_wifi_icon, lv_color_hex(wi.color), 0);
+        lv_obj_set_style_line_color(s_wifi_slash, lv_color_hex(wi.color), 0);
+        previous_wifi = wi.color;
+    }
+    static bool slash_shown;
+    if (slash_shown != wi.slash) {
+        lv_obj_set_flag(s_wifi_slash, LV_OBJ_FLAG_HIDDEN, !wi.slash);
+        slash_shown = wi.slash;
+    }
+#else
     bool joining = w.state == MUSE_WIFI_CONNECTING || w.state == MUSE_WIFI_FAILED;
     const char *wifi = w.state == MUSE_WIFI_CONNECTED ||
                        (joining && (muse_board->epaper || (int)(now * 2) % 2 == 0)) ? LV_SYMBOL_WIFI : "";
+#endif
     if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
     if (s_mute_icon) {   /* speaker_volume 0, or Muse's sound playing, for as long as it lasts (the home has its own row) */
         bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
         const char *mute = muted ? LV_SYMBOL_MUTE : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
+        lv_obj_set_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN, !mute[0]);   /* no empty flex slot */
         if (strcmp(mute, lv_label_get_text(s_mute_icon)) != 0) {
             lv_label_set_text(s_mute_icon, mute);
             ESP_LOGI(TAG, "top row: %s icon %s", muted || !mute[0] ? "muted" : "sound", mute[0] ? "on" : "off");
@@ -4119,6 +4574,9 @@ static void update_chrome(float now)
 #endif
     muse_ble_status_t b;
     muse_ble_status(&b);
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_BUILTIN_MOTION
+    setup_sync(&b, w.state);
+#endif
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     /*
      * A BLE-only gadget: the musegadgets client is the connection that
@@ -4172,7 +4630,7 @@ static void update_chrome(float now)
      * read layout unhides it on the way out. A narrow screen gets the hex tail
      * on its own, which is the part that differs between two of them, rather
      * than a head that ends in dots before it gets there. */
-    const lv_font_t *name_font = s_small ? &lv_font_unscii_8 : &lv_font_unscii_16;
+    const lv_font_t *name_font = s_small ? FACE_TINY : FACE_CAPTION;
     int name_cw = lv_font_get_glyph_width(name_font, 'M', ' ');
     const char *shown = paired ? "" : b.name;
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
@@ -4335,6 +4793,9 @@ static void update_chrome(float now)
     if (upd ? !ask : (let_go || (!b.passkey && !confirm))) {
         set_pair_ok(PAIR_OK_NONE);   /* (an update that isn't asking, or a passkey on the card) */
     }
+    if (!b.passkey && !confirm && !let_go && !upd && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) {
+        lv_label_set_text(s_pair_code, "");
+    }
     lv_obj_set_flag(s_pair, LV_OBJ_FLAG_HIDDEN, !b.passkey && !confirm && !let_go && !upd);
     sync_card();   /* the subtitle band and the call's controls go at once */
     /* The confirm press counts only while the card is on show: drawn, not under the video view
@@ -4460,6 +4921,39 @@ static void set_meter_visible(bool visible)
     s_shown_lit = -1;
 }
 
+/* The static account avatar's listening cue: the mic ring breathes with the
+ * mic level (rests in silence, brightens on speech) alongside the level meter.
+ * Avatar-agnostic — no transform of the account art. The built-in potato's
+ * idle clip already moves, so the pulse stands down while a clip plays. */
+static void mic_ring_pulse(muse_mode_t mode)
+{
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    if (s_small || s_home || !s_mic_ring_ready) {
+        return;
+    }
+    bool listening = mode == MUSE_MODE_LISTENING && muse_mic_ring_on();
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+    if (listening && muse_avatar_motion_playing()) {
+        listening = false;
+    }
+#endif
+    uint16_t color = MUSE_MIC_RING_RGB565;
+    if (listening) {
+        int b = 150 + (int)(s_level * 106.0f);   /* 150..256 of full */
+        if (b > 256) b = 256;
+        b = b / 16 * 16;   /* quantize: the band redraws only on a visible step */
+        int r = (MUSE_MIC_RING_RGB565 >> 11) & 31, g = (MUSE_MIC_RING_RGB565 >> 5) & 63, bl = MUSE_MIC_RING_RGB565 & 31;
+        color = (uint16_t)(((r * b / 256) << 11) | ((g * b / 256) << 5) | (bl * b / 256));
+    }
+    if (color != s_ring_color) {
+        s_ring_color = color;
+        invalidate_ring();   /* its band only, not the screen */
+    }
+#else
+    (void)mode;
+#endif
+}
+
 static void update_power(float now)
 {
     if (now < s_next_power_update) {
@@ -4469,17 +4963,22 @@ static void update_power(float now)
 
     muse_power_t p = muse_state_power();
     char buf[32];
-    if (p.battery_pct < 0) {
+    if (p.unknown) {
+        /* SPEC §7.1: a failed read is unknown, never 0% or a stale charge state. */
+        strlcpy(buf, muse_lang_status("Battery ?"), sizeof(buf));
+    } else if (p.battery_pct < 0) {
         strlcpy(buf, p.usb ? (s_small ? "USB" : muse_lang_status("USB power")) : "", sizeof(buf));
     } else if (s_small) {
         snprintf(buf, sizeof(buf), "%s%d%%", p.charging ? "+" : "", p.battery_pct);
+    } else if (p.charge_done) {
+        snprintf(buf, sizeof(buf), muse_lang_status("Charged %d%%"), p.battery_pct);
     } else if (p.charging) {
         snprintf(buf, sizeof(buf), muse_lang_status("Charging %d%%"), p.battery_pct);
     } else {
         snprintf(buf, sizeof(buf), muse_lang_status("Battery %d%%"), p.battery_pct);
     }
     if (strcmp(buf, lv_label_get_text(s_power_lbl)) != 0) {
-        lv_obj_set_style_text_font(s_power_lbl, muse_lang_label_font(buf, &lv_font_unscii_8), 0);
+        lv_obj_set_style_text_font(s_power_lbl, muse_lang_label_font(buf, FACE_TINY), 0);
         lv_label_set_text(s_power_lbl, buf);
     }
 }
@@ -4499,7 +4998,7 @@ static void set_full_reply(bool on)
         return;
     }
     s_full_reply = on;
-    lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, on);
+    lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, on || !avatar_enabled());
     if (on) {
         lv_obj_set_size(s_caption_lbl, s_w, s_full_reply_h);
         lv_obj_set_style_pad_hor(s_caption_lbl, 3, 0);
@@ -4515,7 +5014,7 @@ static void set_full_reply(bool on)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
         set_caption_font(lv_label_get_text(s_caption_lbl));   /* the band's font, padding, height and long mode */
 #else
-        lv_obj_set_style_text_font(s_caption_lbl, &lv_font_unscii_8, 0);
+        lv_obj_set_style_text_font(s_caption_lbl, FACE_TINY, 0);
         lv_obj_set_style_pad_hor(s_caption_lbl, 0, 0);
 #endif
     }
@@ -4568,13 +5067,32 @@ static void update_status(muse_mode_t mode, float now)
         name = "Out of credits";
         accent = COLOR_NO_CREDITS;
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    static bool last_zh;
+    bool zh = muse_lang_is_zh();
+    if (last_zh != zh) s_shown_name = NULL;
+    last_zh = zh;
+    if (mode == MUSE_MODE_LISTENING) name = zh ? "正在听" : "Listening";
+    if (mode == MUSE_MODE_THINKING) name = zh ? "正在思考" : "Thinking";
+    if (mode == MUSE_MODE_SPEAKING) {
+        name = muse_settings_speaker_on() && muse_settings_volume() ? (zh ? "正在朗读" : "Speaking") : (zh ? "回复" : "Reply");
+    }
+    if (mode == MUSE_MODE_IDLE && presence <= MUSE_PRESENCE_IDLE && muse_settings_product_mic_off()) {
+        name = zh ? "麦克风已关闭" : "Mic off";
+    }
+    if (presence == MUSE_PRESENCE_APPROVAL) name = zh ? "请确认" : "Review request";
+    if (mode != MUSE_MODE_ERROR && presence != MUSE_PRESENCE_NO_CREDITS) accent = COLOR_ACCENT;
+#endif
     bool server_text = presence > MUSE_PRESENCE_IDLE && presence != MUSE_PRESENCE_BUSY && s_presence_text[0];
     if (server_text) name = s_presence_text;
 
     if (name != s_shown_name || (server_text && s_presence_version != s_shown_presence_version)) {
         const char *shown = server_text ? name : muse_lang_status(name);   /* the server's is translated already */
         /* The state in the UI font (Montserrat 20), the compact layout in its 8 px cell. */
-        const lv_font_t *font = muse_lang_label_font(shown, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20);
+        const lv_font_t *font = muse_lang_label_font(shown, s_small ? FACE_TINY : &lv_font_montserrat_20);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        if (!server_text) font = muse_ui_font(MUSE_UI_FONT_BODY);
+#endif
         lv_obj_set_style_text_font(s_state_lbl, font, 0);
         static bool s_label_cut;   /* sized for a server label: one line, cut with dots */
         if ((server_text || s_label_cut) && !muse_board->rim_controls) {
@@ -4624,6 +5142,9 @@ static void update_status(muse_mode_t mode, float now)
     /* Ring: phase progress while listening/speaking, a spinner while thinking
      * or while Muse is busy, and all of it while it waits for an approval. */
     bool spin = mode == MUSE_MODE_THINKING || (presence == MUSE_PRESENCE_BUSY && !muse_board->epaper);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    spin = false;
+#endif
     int ring = 0;
     if (mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING) {
         ring = (int)(muse_state_progress() * RING_RANGE);
@@ -4674,6 +5195,7 @@ static void update_status(muse_mode_t mode, float now)
             s_shown_accent = accent;
         }
     }
+    mic_ring_pulse(mode);   /* the static account avatar's listening cue */
 
     MUSE_CAPTION_BSS static char caption[MUSE_CAPTION_MAX];
     bool fresh = muse_state_caption(caption, sizeof(caption), &s_caption_version);
@@ -4700,6 +5222,11 @@ static void update_status(muse_mode_t mode, float now)
             }
             relaid = s_answer == ANSWER_READ;   /* set_answer() puts the label in its new place */
         }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        /* A realtime call keeps the heard coexistence layout (avatar visible,
+         * rolling tail); a voice note keeps the full-page reading layout. */
+        layout = muse_voice_in_call() ? ANSWER_HEARD : ANSWER_READ;
+#endif
         if (layout != s_page_for) {
             s_page_for = layout;
             muse_chat_set_caption_px(s_answers[layout].w, reply_glyph_px);
@@ -4775,10 +5302,62 @@ static void update_status(muse_mode_t mode, float now)
         if (lbl == s_caption_lbl && shown == caption) {
             muse_text_sentence_case(caption);   /* captions in sentence case; a reply's own text stays as written */
         }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        const lv_font_t *reading = muse_ui_font(MUSE_UI_FONT_BODY);
+        int pitch = lbl == s_caption_lbl || muse_board->round ? 30 : 38;
+        if (answer == ANSWER_HEARD && muse_voice_in_call()) {
+            reading = s_answers[ANSWER_HEARD].font;   /* the heard layout's 16 round / 20 square */
+            pitch = muse_board->round ? 26 : 30;
+        }
+#if CONFIG_MUSE_CJK_FONT
+        else if (muse_text_has_cjk(shown)) reading = caption_font();
+#endif
+        lv_obj_set_style_text_font(lbl, reading, 0);
+        lv_obj_set_style_text_line_space(lbl, LV_MAX(0, pitch - (int)lv_font_get_line_height(reading)), 0);
+#endif
+        if (lbl == s_caption_lbl && s_caption_fit_w > 0 && !s_long && !s_small) {
+            /* The standby bottom row holds a status caption on ONE line
+             * (upstream #494): the reply pager wraps it to the answer
+             * layout's width, and a second line falls off a round panel's
+             * lower chord, half-clipped. Join the paged lines back into one
+             * and, when the joined text measures wider than a single line
+             * survives here, shrink the label to fit instead of wrapping.
+             * Short captions keep the native size. */
+            MUSE_CAPTION_BSS static char joined[MUSE_CAPTION_MAX];
+            const char *fit_text = shown;
+            int fit_scale = 256;
+            if (strchr(shown, '\n')) {
+                size_t o = 0;
+                for (const char *p = shown; *p && o < sizeof(joined) - 1; p++) {
+                    if (*p != '\n') joined[o++] = *p;
+                }
+                joined[o] = '\0';
+                fit_text = joined;
+            }
+            /* A round panel's bottom row survives CAPTION_FIT_W; a rectangle
+             * (the 216 rounded square) keeps the label's design width, which
+             * its placement already holds clear of the corners. */
+            int fit_w = muse_board->round && s_caption_fit_w > CAPTION_FIT_W ? CAPTION_FIT_W : s_caption_fit_w;
+            lv_point_t fit_size;
+            lv_text_get_size(&fit_size, fit_text, lv_obj_get_style_text_font(s_caption_lbl, 0), 0,
+                             CAPTION_LINE_SPACE, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if (fit_size.x > fit_w) {
+                fit_scale = fit_w * 256 / fit_size.x;
+                lv_obj_set_width(s_caption_lbl, fit_size.x + 2);
+            } else {
+                lv_obj_set_width(s_caption_lbl, s_caption_fit_w);
+            }
+            lv_obj_set_style_transform_scale_x(s_caption_lbl, fit_scale, 0);
+            lv_obj_set_style_transform_scale_y(s_caption_lbl, fit_scale, 0);
+            lv_obj_set_style_transform_pivot_x(s_caption_lbl, lv_obj_get_width(s_caption_lbl) / 2, 0);
+            lv_obj_set_style_transform_pivot_y(s_caption_lbl, lv_obj_get_height(s_caption_lbl) / 2, 0);
+            shown = fit_text;   /* the label takes the joined one-liner */
+        }
         if (answer >= 0 && muse_voice_in_call()) {
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
         }
         lv_label_set_text(lbl, shown);
+#if !CONFIG_MUSE_SETTINGS_PRODUCT
         if (answer == ANSWER_READ) {
             const answer_layout_t *l = &s_answers[answer];
             lv_point_t size;
@@ -4791,6 +5370,7 @@ static void update_status(muse_mode_t mode, float now)
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
             lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
         }
+#endif
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         if (s_full_reply) {
             set_full_font();
@@ -5099,7 +5679,12 @@ static void frame_tick_body(void)
     if (s_bench_page >= 0) {
         bool settings = s_bench_page != 0;
         s_bench_page = -1;
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        if (settings) muse_settings_product_show();
+        else muse_settings_product_close();
+#else
         if (s_tv) lv_tileview_set_tile(s_tv, settings ? s_settings : s_face, LV_ANIM_OFF);
+#endif
     }
 #endif
 #if CONFIG_MUSE_LATEST_REPLY
@@ -5115,6 +5700,7 @@ static void frame_tick_body(void)
     notify_sync();
 #endif
     face_bg_sync();
+    avatar_gate_apply();   /* "Show avatar" off hides the avatar (runtime toggle) */
     volume_hint_sync();
     s_avatar_up = false;   /* until this frame gets to drawing Muse */
     float mode_t;
@@ -5145,7 +5731,7 @@ static void frame_tick_body(void)
         ask_hidden();   /* dark: the update card isn't on show, and its presses don't count */
         return;
     }
-#if CONFIG_MUSE_REPLY_NOTIFY
+#if CONFIG_MUSE_REPLY_NOTIFY && !CONFIG_MUSE_SETTINGS_PRODUCT
     {
         float flash = muse_state_flash_level();
         if (flash > 0) {
@@ -5193,6 +5779,12 @@ static void frame_tick_body(void)
         return;
     }
 
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_BUILTIN_MOTION
+    if (setup.root) {
+        setup_tick();
+        return;
+    }
+#endif
     /* Fast attack, slow release keeps the mouth and meter lively but readable. */
     float level = muse_state_level();
     /* The voice task can switch sources after this frame read its mode. */
@@ -5276,14 +5868,18 @@ static void frame_tick_body(void)
 #if CONFIG_MUSE_AVATAR_SYNC
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
     muse_avatar_motion_tick(&pose);
+    const muse_avatar_image_t *personal = muse_avatar_motion_acquire();
+    if (!personal) personal = muse_avatar_acquire();
+    if (!personal) personal = &potato_still;
+#else
+    const muse_avatar_image_t *personal = muse_avatar_acquire();
 #endif
-    const muse_avatar_image_t *personal = display_personal_avatar();
     if (personal) {
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
         /* End the procedural speaking state when personal idle resumes, so
          * the next fallback turn starts its normal mouth/hand controller. */
         if (!s_avatar_visible) muse_pixel_render(&pose);
-        if (personal->release) muse_avatar_motion_seen(personal->revision);
+        if (personal->release && personal->revision != UINT32_MAX) muse_avatar_motion_seen(personal->revision);
 #endif
         uint32_t happy_seq=muse_state_happy_seq();
         if(pose.happy>s_avatar_last_happy+0.1f || (happy_seq!=s_avatar_happy_seq && pose.happy>0))s_avatar_reaction_start=now;
@@ -5609,6 +6205,7 @@ esp_err_t muse_ui_start(void)
         muse_status_build(s_status);
     }
     if (s_settings) {
+        /* Product Network still opens the scan/join/forget subpage. */
         muse_settings_ui_build(s_settings);
     } else {
         muse_menu_build(lv_screen_active(), s_w, s_h);
@@ -5632,6 +6229,9 @@ esp_err_t muse_ui_start(void)
         }
     }
 #endif
+#if CONFIG_MUSE_CONTROL_UI
+    muse_control_ui_attach(s_indev);   /* pull-down control bar + product gestures (P1-T9) */
+#endif
     s_ready = true;
     muse_board->display_unlock();
 
@@ -5648,11 +6248,17 @@ void muse_ui_goto(const char *page)
     if (!strcmp(page, "status") && s_status) {
         lv_tileview_set_tile(s_tv, s_status, LV_ANIM_OFF);
     } else if (!strncmp(page, "settings", 8)) {
-        lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        if (!page[8]) {
+            muse_settings_product_show();
+            return;
+        }
+#endif
         muse_settings_ui_go_home();
         if (page[8] == '/') {
             muse_settings_ui_open(page + 9);
         }
+        lv_tileview_set_tile(s_tv, s_settings, LV_ANIM_OFF);
     } else {
         lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
     }
