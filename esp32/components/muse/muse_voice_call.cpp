@@ -149,6 +149,7 @@ struct call_ev_t {
 
 /* Shared with the voice task. */
 static bool s_inited;
+static const muse_voice_call_gate_t *s_mode_gate;   /* the product's mode seam (FR-13), set at startup */
 static QueueHandle_t s_events;
 static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};             /* the voice task's current call (its start's number) */
@@ -791,6 +792,9 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         muse_vc_uplink_init(&s_up);
         s_mic_len = s_mic_off = 0;
         emit(MUSE_VOICE_CALL_EV_READY, nullptr);
+        if (s_mode_gate && s_mode_gate->outcome) {
+            s_mode_gate->outcome(0);   /* live: the account takes realtime calls */
+        }
     }
     if (acts & MUSE_VC_ACT_ENDED) {
         s_stop_ended = false;
@@ -798,6 +802,9 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         char why[EV_TEXT];
         if (s_call.reason == MUSE_VC_END_REJECTED && s_call.http_status) {
             snprintf(why, sizeof(why), "%s (%d)", muse_vc_end_caption(s_call.reason), s_call.http_status);
+            if (s_mode_gate && s_mode_gate->outcome) {
+                s_mode_gate->outcome(s_call.http_status);   /* the account's verdict on this call */
+            }
         } else if (s_call.reason == MUSE_VC_END_FAILED && s_error[0]) {
             strlcpy(why, s_error, sizeof(why));
         } else {
@@ -1941,9 +1948,15 @@ extern "C" bool muse_voice_call_quit(int wait_ms)
     }
 }
 
+extern "C" void muse_voice_call_set_gate(const muse_voice_call_gate_t *gate)
+{
+    s_mode_gate = gate;
+}
+
 extern "C" bool muse_voice_call_ready(void)
 {
-    return s_inited && muse_chat_ready();
+    return s_inited && muse_chat_ready() &&
+           (!s_mode_gate || !s_mode_gate->allowed || s_mode_gate->allowed());
 }
 
 extern "C" void muse_voice_call_start(void)

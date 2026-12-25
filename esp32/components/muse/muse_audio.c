@@ -195,6 +195,35 @@ static bool dma_fits(void)
     return false;
 }
 
+/* Boot DMA early warning (wiki/memory-dma-budget.md §6): the static budget
+ * gate (tools/check_memory_budget.py) cannot see runtime DMA use. TLS
+ * TX needs a 16 KiB internal DMA reserve (NOISE_TX_DMA_RESERVE_BYTES,
+ * noise_tunnel_internal.h — private to main, mirrored here); a largest free
+ * block below it at an audio milestone means link sends will stall. Warn and
+ * latch a one-time flag — never abort: the dma_fits guards still refuse
+ * allocations that don't fit. */
+#define DMA_BOOT_RESERVE_BYTES (16 * 1024)
+static bool s_dma_boot_low;
+
+bool muse_audio_dma_probe(const char *milestone)
+{
+    const size_t free = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+    const muse_audio_dma_t b = dma_budget();
+    const bool fits = muse_audio_dma_fits(&b, free, largest);
+    if (largest >= DMA_BOOT_RESERVE_BYTES) {
+        ESP_LOGI(TAG, "%s: DMA free=%u largest=%u (codec open needs %u B: %s)",
+                 milestone, (unsigned)free, (unsigned)largest, (unsigned)b.need, fits ? "fits" : "short");
+        return true;
+    }
+    if (!s_dma_boot_low) {   /* warn once per boot; later milestones still return false */
+        s_dma_boot_low = true;
+        ESP_LOGW(TAG, "%s: DMA free=%u largest=%u under the %u B TLS TX reserve (codec open needs %u B): link sends may stall",
+                 milestone, (unsigned)free, (unsigned)largest, (unsigned)DMA_BOOT_RESERVE_BYTES, (unsigned)b.need);
+    }
+    return false;
+}
+
 /* ESP_ERR_NO_MEM: not opened, their DMA buffers wouldn't fit (try again later). */
 static esp_err_t open_codecs(void)
 {
@@ -384,6 +413,27 @@ void muse_audio_power(bool on)
     unlock();
 }
 
+/* The board's audio_init refused at boot (its NO_MEM path in muse_audio_init:
+ * e.g. the 216 keeps I2S + AEC DMA free for the avatar during provisioning).
+ * The first read or write after the refusal retries the whole init, at the
+ * same once-a-second pace as a codec reopen. Call with the lock. */
+static void init_locked(void)
+{
+    codec_power(true);
+    esp_err_t err = muse_board->audio_init(&s_spk, &s_mic);
+    if (err == ESP_OK && !(s_spk && (s_mic || muse_board->mic_read))) {
+        err = ESP_FAIL;
+    }
+    if (err != ESP_OK) {
+        codec_power(false);
+        return;
+    }
+    if (muse_board->i2s_ready_at_init) {
+        s_held_buf = dma_budget().buf;   /* the board's channels already hold these buffers */
+    }
+    open_locked();
+}
+
 /*
  * Reads and writes: the codecs are open, or open now. While they should be
  * open but their DMA buffers don't fit (open_codecs), they try again at most
@@ -400,9 +450,13 @@ static bool ensure_open(void)
     if (!lock_within(5000, __func__)) {
         return false;
     }
-    if (!s_open && s_want_open && s_spk) {
+    if (!s_open && s_want_open) {
         s_retry_us = esp_timer_get_time() + 1000 * 1000;
-        open_locked();
+        if (s_spk) {
+            open_locked();
+        } else if (muse_board->audio_init) {
+            init_locked();
+        }
     }
     bool open = s_open;
     unlock();

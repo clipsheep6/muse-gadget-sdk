@@ -135,7 +135,7 @@ bool muse_wakeword_listening(void)
      * so nothing more is heard, and wakeword.disable's reply and the
      * indicator must not say listening. On only once applied. */
     return s_started && s_enabled && s_applied_enabled && s_runner_ok && !s_applied_playback &&
-           !s_applied_ptt_turn && !muse_voice_resting();
+           !s_applied_ptt_turn && !muse_voice_resting() && !muse_voice_capture_blocked();
 }
 
 void muse_wakeword_set_ptt_turn(bool active)
