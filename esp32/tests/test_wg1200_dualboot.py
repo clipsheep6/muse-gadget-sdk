@@ -972,7 +972,8 @@ class BoardShHandoffTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.root = self.tmp / "esp32"
-        for rel in ("tools/muse/board.sh", "tools/muse/ports.py", "tools/wg1200_dualboot.sh",
+        for rel in ("tools/muse/board.sh", "tools/muse/ports.py", "tools/muse/sdk_token_guard.py",
+                    "tools/redact.py", "tools/wg1200_dualboot.sh",
                     "tools/wg1200_unit.py", "partitions_wg1200_dualboot.csv"):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, self.root / rel)
@@ -980,6 +981,7 @@ class BoardShHandoffTest(unittest.TestCase):
             (self.root / build / "partition_table").mkdir(parents=True)
             (self.root / build / "partition_table/partition-table.bin").write_bytes(partition_table(DUAL_BOOT))
             (self.root / build / "muse-gadget.bin").write_bytes(muse_image(build.encode()))
+            (self.root / build / "sdkconfig").write_text('CONFIG_GADGET_SDK_TOKEN=""\n')
         stubs = self.tmp / "stubs"
         stubs.mkdir()
         pythonpath = install_fake_esptool(stubs)
