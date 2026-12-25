@@ -15,8 +15,8 @@
  */
 #include "sdkconfig.h"
 #include "muse_touch.h"
-#if CONFIG_MUSE_SCREEN_ROTATION
 #include "muse_board.h"
+#if CONFIG_MUSE_SCREEN_ROTATION
 #include "muse_motion.h"
 #include "muse_rotation.h"
 #endif
@@ -222,7 +222,14 @@ void muse_touch_poll(void)
     }
     lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
     uint32_t seq = muse_link_prompt_seq();
+    /* Degraded mode (muse_lvgl_hold gave up pausing): LVGL may still run and read
+     * touch itself. Take a bounded display lock around the controller read so the
+     * adapter's gesture-state write can't race the LVGL worker; skip when busy. */
+    if (!muse_board->display_lock(100)) {
+        return;
+    }
     s_board_read(s_indev, &d);
+    muse_board->display_unlock();
     user_touch(d.state == LV_INDEV_STATE_PRESSED);
     muse_input_touch_sample(d.state == LV_INDEV_STATE_PRESSED, seq);
     if (passcode_owns()) {

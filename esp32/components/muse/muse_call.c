@@ -1781,6 +1781,13 @@ static void poll_video_touch(void)
     if (!read) {
         return;
     }
+    /* Degraded mode: muse_lvgl_hold can give up pausing while muse_video_drawing()
+     * still reports paused, so LVGL keeps running. Serialize this controller read
+     * and the press handling (tap() reads an LVGL object flag) with the LVGL worker
+     * via a bounded display lock; skip this 10 ms round when the lock is busy. */
+    if (!muse_board->display_lock(100)) {
+        return;
+    }
     /* Clear only stale marks from before an active press began; while a press
      * is down, keep any loss recorded by another poller (e.g. muse_touch_poll)
      * until this press releases. */
@@ -1812,6 +1819,7 @@ static void poll_video_touch(void)
         muse_state_poke();
     }
     was_down = down;
+    muse_board->display_unlock();
 #endif
 }
 

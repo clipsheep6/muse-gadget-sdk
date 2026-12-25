@@ -436,6 +436,10 @@ bool muse_video_shown32(uint32_t *frame)
 
 bool muse_video_drawing(void)
 {
+    /* s_paused is set before muse_lvgl_hold and stays true even when that pause
+     * is given up (both bounded tries timed out): true here does NOT guarantee
+     * the LVGL worker stopped. Callers that read LVGL state off this flag must
+     * serialize with the worker (bounded display_lock) for the degraded case. */
     return s_paused;
 }
 
