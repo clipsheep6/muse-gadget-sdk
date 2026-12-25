@@ -1,0 +1,42 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Waveshare S3 2.16 offline audio / UX test harness (P1-T15/T16 implementation
+# part). Loads last, after devices/sdkconfig.muse-waveshare-s3-216. Build:
+#   MUSE_LOCAL_TEST=1 tools/muse/board.sh build s3-216
+# No network is needed to exercise the screen-on UX chain or measure AEC:
+# a mock cloud reply + a local stored MP3 stand in for the cloud and Edge TTS.
+
+# The offline harness: aec_play / aec_rec / aec_cal / ux_mock / ux_tts_local /
+# ux_state console commands, the local TTS provider and the AEC delay scaffold.
+CONFIG_MUSE_LOCAL_TEST=y
+
+# T15 L1 hardware echo-reference front-end: ES7210 TDM MIC3 + direct esp-sr AEC,
+# board-side mic_read + echo_cancelled. Gain / slot order are 待标定 (on device).
+CONFIG_MUSE_216_AEC_FRONTEND=y
+
+# Avatar off in this offline harness: after esp-sr AEC the base image is
+# 4,067,328 B of the 4 MB OTA slot (~124 KB free), and avatar sync + clip
+# playback + the 208 KB potato pack add ~450 KB, overflowing the slot. Sync
+# also needs the network this harness mocks out. The default s3-216 build
+# carries the full animated potato avatar + account sync; MUSE_AVATAR_ANIMATIONS,
+# MUSE_AVATAR_BUILTIN_MOTION and MUSE_AVATAR_AUTO_PERSONAL drop with SYNC here.
+CONFIG_MUSE_AVATAR_SYNC=n
+
+# No Chinese fonts in this image either: the harness stays English (the
+# default s3-216 build and the host layout harness verify the Chinese UI).
+# The 16 px CJK font (~499 KB) and the fixed-UI subsets plus zh tables
+# (~125 KB) would now fit the 4 MB slot beside the direct-AEC harness.
+CONFIG_MUSE_CJK_FONT=n
+CONFIG_MUSE_UI_LANG_ZH=n
