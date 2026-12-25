@@ -18,7 +18,14 @@
 
 muse_chat_fail_t muse_resend_failure(int status, bool body_sent)
 {
-    /* 408 and 429 ask to try later; the rest of 4xx won't change. */
+    /* 400 is retryable: a well-formed note can meet a transient server-side
+     * 400 regression (issues/557), and a 400 means Muse rejected it (did not
+     * take it), so sending again is safe even when the body went up whole.
+     * The backoff below plus the queue's retention eviction bound the retries.
+     * 408 and 429 ask to try later; the rest of 4xx is Muse's final word. */
+    if (status == 400) {
+        return MUSE_CHAT_FAIL_RETRY;
+    }
     if (status >= 400 && status < 500 && status != 408 && status != 429) {
         return MUSE_CHAT_FAIL_REFUSED;
     }

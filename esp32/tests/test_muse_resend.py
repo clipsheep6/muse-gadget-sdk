@@ -81,12 +81,18 @@ class ResendRules(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.stderr)
         return int(ran.stdout)
 
-    def test_refusals_are_4xx_but_408_and_429_whenever_they_come(self):
-        for status in (400, 401, 403, 404, 413, 422, 499):
+    def test_refusals_are_4xx_but_400_408_and_429_whenever_they_come(self):
+        for status in (401, 403, 404, 413, 422, 499):
             for body_sent in (0, 1):
                 self.assertEqual(self.run_rule('failure', status, body_sent), REFUSED, status)
         for status in (408, 429, 500, 502, 503):
             self.assertEqual(self.run_rule('failure', status, 0), RETRY, status)
+
+    def test_400_is_retryable_even_when_the_body_went_up(self):
+        # issues/557: a well-formed note can meet a transient server 400
+        # regression; a 400 means Muse rejected it, so retry is safe either way.
+        for body_sent in (0, 1):
+            self.assertEqual(self.run_rule('failure', 400, body_sent), RETRY)
 
     def test_a_note_that_went_up_whole_is_never_sent_twice(self):
         # No ack, or a server error after the last chunk: Muse may have it.
