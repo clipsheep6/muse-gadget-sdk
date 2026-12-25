@@ -537,6 +537,37 @@ Before treating this as a production personal-avatar replacement:
   populated Apps data. Interrupted staging files must remain harmless and
   reclaimable without deleting Apps or the previous complete pack.
 
+### Built-in animated character and auto-replace (product fork)
+
+`CONFIG_MUSE_AVATAR_BUILTIN_MOTION` (off upstream, on for the Waveshare S3
+2.16) compiles the official potato character's pack into the app:
+`avatar/potato_pack.dat`, made by `tools/gen_avatar_pack.py` from the state
+MP4s (192×192, 12 fps, CRF 23, source identity `muse-potato-builtin-v1`,
+five clips: idle, waking, working, making, waiting; no celebrate clip). The
+clip worker plays it for the Built-in source and as the fallback while My
+Muse has no personal still or clip pack to show; a personal still or pack
+always replaces it, through the same acquire/strip path, memory budget and
+full pack validation. Pose mapping: boot → waking (one-shot), thinking with
+call work → working, thinking without it → waiting, else idle. The making
+clip has no distinct upstream state signal and is reachable through
+`avatar.motion.preview=3` only.
+
+`CONFIG_MUSE_AVATAR_AUTO_PERSONAL` selects My Muse at boot while no Avatar
+source choice is stored, so the account's static WebP still downloads and
+replaces the built-in character automatically (the worker persists the
+switch). An explicit Built-in or My Muse choice is kept.
+
+Deferred, not implemented: automatic derivation of the account's HD motion
+pack after a daily avatar change (the VM-side conversion/manifest contract
+below), and the 512 KiB still download cap / server re-encode limits are
+unchanged. Personal motion packs still install through
+`tools/muse/avatar_clips.py` over USB. On-device decode rate, auto-replace
+with a real account, and the AIDOL (P4 360×360) enablement are not yet
+validated. The offline `MUSE_LOCAL_TEST=1` harness turns avatar sync off
+(`CONFIG_MUSE_AVATAR_SYNC=n`): after esp-sr AEC its image leaves only ~124 KB
+of the 4 MB OTA slot, short of the ~450 KB the feature adds, and sync needs
+the network the harness mocks out. The default `s3-216` build carries it.
+
 ## Optional appearance integration
 
 Avatar syncing and clip playback build independently of the optional appearance

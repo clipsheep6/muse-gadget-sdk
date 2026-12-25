@@ -19,6 +19,7 @@
 #endif
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
@@ -44,8 +45,8 @@
 #define HOLD_US 5000000
 #define CALL_HOLD_US 60000000
 #define MOTION_STACK_BYTES 6144
-#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18
-/* An online S3-18 can resume with 54 KiB of internal SRAM. Budget the
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18 || CONFIG_MUSE_BOARD_WAVESHARE_S3_216
+/* The S3-18 and S3-216 can start with ~50 KiB internal SRAM. Budget the
  * worker stack and 2 KiB of overhead before starting it. By the time we
  * open the decoder those allocations already count against free SRAM. */
 #define MOTION_SRAM_MIN (40*1024)
@@ -60,7 +61,7 @@
  * call audio keeps its CPU. A 16 fps clip plays at half speed. */
 #define CALL_PACE_US 125000
 #define CALL_REST_US 20000
-typedef struct { muse_avatar_image_t view; unsigned refs; int clip; unsigned epoch; } frame_t;
+typedef struct { muse_avatar_image_t view; unsigned refs; int clip; unsigned epoch; bool builtin; } frame_t;
 static portMUX_TYPE s_guard=portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_source[32],s_binding[32];
 static bool s_bound;
@@ -122,6 +123,43 @@ static bool current(unsigned epoch) {
     portENTER_CRITICAL(&s_guard);bool ok=s_bound && s_epoch==epoch;portEXIT_CRITICAL(&s_guard);
     return ok && atomic_load(&s_enabled) && muse_avatar_personal_allowed();
 }
+#if defined(MUSE_AVATAR_BUILTIN_MOTION)
+/* The official potato character (avatar/potato_pack.dat, tools/gen_avatar_pack.py),
+ * on disk or embedded. It plays for the Built-in source and as the fallback while My Muse
+ * has nothing personal to show; its identity is fixed, not a paired-VM binding. */
+static const uint8_t kBuiltinSource[32]="muse-potato-builtin-v1";
+#if !CONFIG_MUSE_AVATAR_FILE_MOTION
+extern const uint8_t builtin_pack_start[] __asm__("_binary_avatar_builtin_mav_start");
+extern const uint8_t builtin_pack_end[] __asm__("_binary_avatar_builtin_mav_end");
+#endif
+static bool builtin_wanted(void) {
+    if(muse_avatar_source()==MUSE_AVATAR_BUILTIN) return true;
+    portENTER_CRITICAL(&s_guard);bool bound=s_bound;portEXIT_CRITICAL(&s_guard);
+    if(bound) return false;
+    const muse_avatar_image_t *still=muse_avatar_acquire();
+    if(still) {muse_avatar_release(still);return false;}
+    return true;
+}
+static bool builtin_current(unsigned epoch) {
+    portENTER_CRITICAL(&s_guard);bool ok=s_epoch==epoch;portEXIT_CRITICAL(&s_guard);
+    return ok && atomic_load(&s_enabled) && builtin_wanted();
+}
+#define active(epoch,builtin) ((builtin)?builtin_current(epoch):current(epoch))
+#else
+#define builtin_wanted() false
+#define active(epoch,builtin) current(epoch)
+#endif
+/* Product listening motion: the built-in potato keeps its idle clip (blink /
+ * sway) playing while listening, paced like call playback so capture keeps its
+ * CPU. A personal still has no clip to play; its listening cue is the mic ring
+ * and level meter (muse_ui.c), never a transform of the account art. */
+static bool listening_idle_playback(muse_mode_t mode) {
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    return mode==MUSE_MODE_LISTENING && builtin_wanted();
+#else
+    (void)mode; return false;
+#endif
+}
 static void release_frame(const muse_avatar_image_t *view) {
     frame_t *f=(frame_t *)view;
     portENTER_CRITICAL(&s_guard);bool last=--f->refs==0;portEXIT_CRITICAL(&s_guard);
@@ -132,12 +170,23 @@ static void publish(frame_t *f) {
     if(old) release_frame(&old->view);
 }
 const muse_avatar_image_t *muse_avatar_motion_acquire(void) {
-    if(!muse_avatar_personal_allowed()) return NULL;
+    bool personal=muse_avatar_personal_allowed();
+    bool builtin=builtin_wanted();   /* outside s_guard: it takes the sync image guard */
+    if(!personal && !builtin) return NULL;
     portENTER_CRITICAL(&s_guard);
     frame_t *f=s_frame;
-    if(!s_bound || !atomic_load(&s_enabled) || !f || f->epoch!=s_epoch) f=NULL;
+    if(!atomic_load(&s_enabled) || !f || f->epoch!=s_epoch) f=NULL;
+    if(f && (f->builtin ? !builtin : (!s_bound || !personal))) f=NULL;
     if(f) f->refs++;
     portEXIT_CRITICAL(&s_guard);return f?&f->view:NULL;
+}
+const muse_avatar_image_t *muse_avatar_motion_setup_idle(void) {
+    portENTER_CRITICAL(&s_guard);
+    frame_t *f=s_frame;
+    if(!atomic_load(&s_enabled) || !f || !f->builtin || f->clip!=MUSE_CLIP_IDLE || f->epoch!=s_epoch) f=NULL;
+    if(f) f->refs++;
+    portEXIT_CRITICAL(&s_guard);
+    return f?&f->view:NULL;
 }
 void muse_avatar_motion_bind(const uint8_t source[32],const uint8_t binding[32]) {
     frame_t *old=NULL;
@@ -184,6 +233,28 @@ bool muse_avatar_motion_frees(size_t need) {
     size_t held=atomic_load(&s_running)?atomic_load(&s_held)+atomic_load(&s_pending):0;
     return free<need && free+held+frame>=need;
 }
+#if !defined(MUSE_AVATAR_BUILTIN_PACK) || CONFIG_MUSE_AVATAR_FILE_MOTION
+static uint8_t *read_pack(const char *path,const uint8_t source[32],const uint8_t *binding,
+                          muse_avatar_pack_t *p,bool *no_room) {
+    *no_room=false;
+    if(!muse_avatar_files_mount()) return NULL;
+    FILE *f=fopen(path,"rb");if(!f)return NULL;
+    uint8_t stored_binding[32];
+    const size_t prefix=binding?sizeof(stored_binding):0;
+    bool ok=!fseek(f,0,SEEK_END);long length=ok?ftell(f):-1;
+    ok=ok && length>96 && (size_t)length<=MUSE_AVATAR_PACK_MAX+prefix && !fseek(f,0,SEEK_SET);
+    size_t size=ok?(size_t)length-prefix:0;
+    if(ok && binding) ok=fread(stored_binding,1,32,f)==32 && !memcmp(stored_binding,binding,32);
+    uint8_t *data=ok && heap_caps_get_free_size(MALLOC_CAP_SPIRAM)>size+RESERVE?
+        heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
+    *no_room=ok && !data;
+    ok=data && fread(data,1,size,f)==size && !ferror(f);
+    fclose(f);
+    if(ok) ok=muse_avatar_pack_parse(data,size,source,p);
+    if(!ok) {heap_caps_free(data);return NULL;}
+    return data;
+}
+#endif
 /* no_room: a pack that may be good found too little memory free to load (tried
  * again later), not a missing, foreign or damaged one. */
 static uint8_t *load_pack(const uint8_t source[32],const uint8_t binding[32],muse_avatar_pack_t *p,bool *no_room) {
@@ -205,21 +276,7 @@ static uint8_t *load_pack(const uint8_t source[32],const uint8_t binding[32],mus
     if(!muse_avatar_pack_parse(data,size,data+28,p)) {heap_caps_free(data);return NULL;}
     return data;
 #else
-    if(!muse_avatar_files_mount()) return NULL;
-    FILE *f=fopen(PACK_FILE,"rb");if(!f)return NULL;
-    uint8_t stored_binding[32];
-    bool ok=!fseek(f,0,SEEK_END);long length=ok?ftell(f):-1;
-    ok=ok && length>96 && length<=MUSE_AVATAR_PACK_MAX+32 && !fseek(f,0,SEEK_SET);
-    size_t size=ok?(size_t)length-32:0;
-    if(ok) ok=fread(stored_binding,1,32,f)==32 && !memcmp(stored_binding,binding,32);
-    uint8_t *data=ok && heap_caps_get_free_size(MALLOC_CAP_SPIRAM)>size+RESERVE?
-        heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
-    *no_room=ok && !data;
-    ok=data && fread(data,1,size,f)==size && !ferror(f);
-    fclose(f);
-    if(ok) ok=muse_avatar_pack_parse(data,size,source,p);
-    if(!ok) {heap_caps_free(data);return NULL;}
-    return data;
+    return read_pack(PACK_FILE,source,binding,p,no_room);
 #endif
 }
 /* What starting a decoder for a clip still has to allocate, on top of what is
@@ -271,27 +328,47 @@ static void run(void *arg) {
     muse_avatar_pack_t pack={0};uint8_t *bytes=NULL,*scratch=NULL;
     muse_vdec_t *dec=NULL;int clip=-1;uint32_t cursor=0,frame=0;
     int64_t due=0,paused_since=0,last_pub=0,admission_since=0,next_decode=0;
-    bool idle_stop=false,yielded=false,admission_failed=false;
+    bool idle_stop=false,yielded=false,admission_failed=false,builtin=false;
     for(;;) {
         unsigned wanted_epoch;bool bound=keys(source,binding,&wanted_epoch);
+#if defined(MUSE_AVATAR_BUILTIN_MOTION)
+        builtin=!bound && builtin_wanted();
+#endif
         if(atomic_load(&s_yields)) {yielded=true;break;}
-        if(!bound || !atomic_load(&s_enabled) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL) break;
+        if(!atomic_load(&s_enabled) || (!bound && !builtin) ||
+           (bound && muse_avatar_source()!=MUSE_AVATAR_PERSONAL)) break;
         if(wanted_epoch!=epoch) {
             muse_vdec_close(dec);dec=NULL;heap_caps_free(bytes);bytes=NULL;clip=-1;
             atomic_store(&s_loaded,0);atomic_store(&s_allocated,0);epoch=wanted_epoch;
             bool no_room;
-            bytes=load_pack(source,binding,&pack,&no_room);
+            bool loaded;
+#if defined(MUSE_AVATAR_BUILTIN_MOTION)
+            if(builtin) {
+#if CONFIG_MUSE_AVATAR_FILE_MOTION
+                bytes=read_pack("/files/potato_pack.dat",kBuiltinSource,NULL,&pack,&no_room);
+                loaded=bytes!=NULL;
+#else
+                /* tinyh264 only mutates the per-frame scratch buffer. */
+                no_room=false;
+                loaded=muse_avatar_pack_parse(builtin_pack_start,builtin_pack_end-builtin_pack_start,kBuiltinSource,&pack);
+#endif
+            } else
+#endif
+            {
+                bytes=load_pack(source,binding,&pack,&no_room);
+                loaded=bytes!=NULL;
+            }
             /* Too little room is for now (a voice note's recording, a video): tried again later, as a decoder
              * that can't start is. A pack that isn't there or isn't good stays failed. */
-            if(!bytes) {if(no_room)admission_failed=true;else atomic_store(&s_failed,true);break;}
+            if(!loaded) {if(no_room)admission_failed=true;else atomic_store(&s_failed,true);break;}
             atomic_store(&s_coverage,pack.coverage);atomic_store(&s_loaded,(unsigned)pack.size);
-            atomic_store(&s_held,pack.size+(scratch?MUSE_AVATAR_FRAME_MAX:0));
+            atomic_store(&s_held,(bytes?pack.size:0)+(scratch?MUSE_AVATAR_FRAME_MAX:0));
             if(atomic_load(&s_yields)) {yielded=true;break;}   /* asked for during the load */
         }
         int want=atomic_load(&s_want);
         int64_t now=esp_timer_get_time();
         muse_mode_t mode=muse_state_mode(NULL);
-        bool in_call_playback=call_playback(mode);
+        bool in_call_playback=call_playback(mode) || listening_idle_playback(mode);
         bool paused=muse_state_asleep() || now-atomic_load(&s_last_ui)>200000 || want<0 ||
                     ((mode==MUSE_MODE_LISTENING || mode==MUSE_MODE_SPEAKING) && !in_call_playback) ||
                     mode==MUSE_MODE_OFF || atomic_load(&s_installing);
@@ -309,7 +386,7 @@ static void run(void *arg) {
         if(want!=clip || !dec) {
             bool different=want!=clip;
             muse_vdec_close(dec);dec=NULL;
-            atomic_store(&s_held,pack.size+(scratch?MUSE_AVATAR_FRAME_MAX:0));
+            atomic_store(&s_held,(bytes?pack.size:0)+(scratch?MUSE_AVATAR_FRAME_MAX:0));
             size_t free_psram=heap_caps_get_free_size(MALLOC_CAP_SPIRAM),dec_need=0;
             if(free_psram<RESERVE || decoder_bytes(&pack,want,scratch!=NULL,&dec_need)>free_psram-RESERVE ||
                heap_caps_get_free_size(MUSE_SIMD_CAPS)<MOTION_SRAM_MIN) {
@@ -319,7 +396,11 @@ static void run(void *arg) {
                  * after the wait, release everything and retry in 30 s, not
                  * every second. A sync yield, a long pause or sleep releases
                  * everything above sooner. */
-                if(!admission_since)admission_since=now;
+                if(!admission_since) {
+                    admission_since=now;
+                    ESP_LOGI("avatar", "waiting for decoder: free PSRAM %u, decoder %u, internal %u",
+                             (unsigned)free_psram, (unsigned)dec_need, (unsigned)heap_caps_get_free_size(MUSE_SIMD_CAPS));
+                }
                 if(now-admission_since>5000000) {admission_failed=true;break;}
                 vTaskDelay(pdMS_TO_TICKS(1000));continue;
             }
@@ -330,7 +411,7 @@ static void run(void *arg) {
             dec=muse_vdec_open(MUSE_VIDEO_CODEC_H264,pack.width,pack.height);
             if(!dec) {admission_failed=true;break;}
             muse_vdec_limit_refs(dec,1);
-            atomic_store(&s_held,pack.size+MUSE_AVATAR_FRAME_MAX+dec_need);
+            atomic_store(&s_held,(bytes?pack.size:0)+MUSE_AVATAR_FRAME_MAX+dec_need);
             clip=want;cursor=0;frame=0;if(different)due=0;
         }
         const uint8_t *data;uint32_t size;
@@ -349,7 +430,7 @@ static void run(void *arg) {
              * the loop decides ends the rest at once, with no picture taken: a sync yield, the call ending, a
              * clip change, a view hiding the avatar (its ticks stop). A video view opening stops the worker
              * here, as the pause path does, so its pack and decoder are free before the video needs the room. */
-            while(esp_timer_get_time()<next_decode && current(epoch) && atomic_load(&s_want)==clip &&
+            while(esp_timer_get_time()<next_decode && active(epoch,builtin) && atomic_load(&s_want)==clip &&
                   !atomic_load(&s_yields) && !video_open() && esp_timer_get_time()-atomic_load(&s_last_ui)<=200000 &&
                   call_playback(muse_state_mode(NULL)))
                 vTaskDelay(pdMS_TO_TICKS(2));
@@ -396,7 +477,7 @@ static void run(void *arg) {
              * decoding the references, and let this picture's slot pass as a
              * shown one would, so the clip is on time when room comes back. */
             atomic_fetch_add(&s_skipped,1);
-            while(esp_timer_get_time()<due && current(epoch) && atomic_load(&s_want)==clip && !atomic_load(&s_yields))
+            while(esp_timer_get_time()<due && active(epoch,builtin) && atomic_load(&s_want)==clip && !atomic_load(&s_yields))
                 vTaskDelay(pdMS_TO_TICKS(2));
             due+=interval;
             vTaskDelay(pdMS_TO_TICKS(1));continue;
@@ -404,26 +485,27 @@ static void run(void *arg) {
         bool frame_no_room;
         frame_t *f=make_frame(&pic,pack.width,pack.height,clip,epoch,&frame_no_room);
         if(!f) {if(frame_no_room)admission_failed=true;else atomic_store(&s_failed,true);break;}
+        f->builtin=builtin;   /* before publication: acquire checks it against personal content */
         atomic_store(&s_pending,sizeof(frame_t)+(size_t)pack.width*pack.height*2);
         unsigned elapsed=(unsigned)(esp_timer_get_time()-started);
         atomic_store(&s_dec_us,elapsed);if(elapsed>atomic_load(&s_peak_us)) atomic_store(&s_peak_us,elapsed);
         /* Keep the source timeline. The next iteration can decode an overdue
          * reference without converting it, rather than stretching the clip. */
         if(esp_timer_get_time()>due)atomic_fetch_add(&s_late,1);
-        while(esp_timer_get_time()<due && current(epoch) && atomic_load(&s_want)==clip && !atomic_load(&s_yields))
+        while(esp_timer_get_time()<due && active(epoch,builtin) && atomic_load(&s_want)==clip && !atomic_load(&s_yields))
             vTaskDelay(pdMS_TO_TICKS(2));
-        if(current(epoch) && atomic_load(&s_want)==clip) {publish(f);atomic_fetch_add(&s_frames,1);last_pub=esp_timer_get_time();}
+        if(active(epoch,builtin) && atomic_load(&s_want)==clip) {publish(f);atomic_fetch_add(&s_frames,1);last_pub=esp_timer_get_time();}
         else release_frame(&f->view);
         atomic_store(&s_pending,0);
         due+=interval;
-        atomic_store(&s_allocated,(unsigned)pack.size+(unsigned)pack.width*pack.height*2);
+        atomic_store(&s_allocated,(bytes?(unsigned)pack.size:0)+(unsigned)pack.width*pack.height*2);
         vTaskDelay(pdMS_TO_TICKS(1));
     }
     /* Long hidden/voice/sleep pauses release decoding resources but retain one
      * bounded RGB frame to bridge the next decoder warm-up. */
     /* A worker started in the tick/yield race exits yielded with epoch still
      * 0: the published frame is the current binding's, so keep it. */
-    bool retained=current(epoch) || (yielded && !epoch && muse_avatar_personal_allowed());
+    bool retained=active(epoch,builtin) || (yielded && !epoch && (muse_avatar_personal_allowed() || builtin_wanted()));
     if(!retained)publish(NULL);
     muse_vdec_close(dec);heap_caps_free(bytes);heap_caps_free(scratch);
     atomic_store(&s_held,0);
@@ -435,17 +517,30 @@ bool muse_avatar_motion_preview(unsigned clip) {
     atomic_store(&s_preview,clip);atomic_store(&s_preview_until,esp_timer_get_time()+8000000);return true;
 }
 void muse_avatar_motion_tick(const muse_pose_t *pose) {
-    if(!atomic_load(&s_enabled) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL) {atomic_store(&s_want,-1);return;}
+    bool builtin=builtin_wanted();
+#if defined(MUSE_AVATAR_BUILTIN_MOTION)
+    /* A personal still can arrive while a paused worker retains its final frame. */
+    if(!builtin && !atomic_load(&s_running)) {
+        portENTER_CRITICAL(&s_guard);
+        frame_t *old=s_frame && s_frame->builtin?s_frame:NULL;
+        if(old) s_frame=NULL;
+        portEXIT_CRITICAL(&s_guard);
+        if(old) release_frame(&old->view);
+    }
+#endif
+    if(!atomic_load(&s_enabled) || (muse_avatar_source()!=MUSE_AVATAR_PERSONAL && !builtin)) {atomic_store(&s_want,-1);return;}
     unsigned coverage=atomic_load(&s_coverage);
     int clip=pose->mode==MUSE_MODE_BOOT && (coverage&(1u<<MUSE_CLIP_WAKING))?MUSE_CLIP_WAKING:
-        pose->mode==MUSE_MODE_THINKING && pose->working>0 && (coverage&(1u<<MUSE_CLIP_WORKING))?MUSE_CLIP_WORKING:MUSE_CLIP_IDLE;
+        pose->mode==MUSE_MODE_THINKING && pose->working>0 && (coverage&(1u<<MUSE_CLIP_WORKING))?MUSE_CLIP_WORKING:
+        pose->mode==MUSE_MODE_THINKING && (coverage&(1u<<MUSE_CLIP_WAITING))?MUSE_CLIP_WAITING:MUSE_CLIP_IDLE;
     if(pose->mode==MUSE_MODE_IDLE && pose->happy<=0.01f && esp_timer_get_time()<atomic_load(&s_preview_until)) clip=(int)atomic_load(&s_preview);
     atomic_store(&s_want,clip);atomic_store(&s_last_ui,esp_timer_get_time());
-    if(((pose->mode==MUSE_MODE_LISTENING || pose->mode==MUSE_MODE_SPEAKING) && !call_playback(pose->mode)) ||
+    if(((pose->mode==MUSE_MODE_LISTENING || pose->mode==MUSE_MODE_SPEAKING) && !call_playback(pose->mode) &&
+        !listening_idle_playback(pose->mode)) ||
        pose->mode==MUSE_MODE_OFF || atomic_load(&s_installing))return;
     portENTER_CRITICAL(&s_guard);bool bound=s_bound;portEXIT_CRITICAL(&s_guard);
-    if(bound && !atomic_load(&s_failed) && !atomic_load(&s_yields) && esp_timer_get_time()>=atomic_load(&s_retry_after)) {
-#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18
+    if((bound||builtin) && !atomic_load(&s_failed) && !atomic_load(&s_yields) && esp_timer_get_time()>=atomic_load(&s_retry_after)) {
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_18 || CONFIG_MUSE_BOARD_WAVESHARE_S3_216
         if(atomic_load(&s_running))return;
         /* Avoid creating the task and loading the pack when memory is tight. */
         if(heap_caps_get_free_size(MUSE_SIMD_CAPS)<MOTION_SRAM_MIN+MOTION_STACK_BYTES+2048) {

@@ -493,6 +493,7 @@ def stage_motion(stage):
     pack setting is what Kconfig writes by default: nothing may depend on optimization to
     drop the built-in pack's symbols (GCC keeps them at -O0)."""
     (stage / 'fakes.h').write_text(FAKES)
+    (stage / 'esp_log.h').write_text('#define ESP_LOGI(...) ((void)0)\n')
     for name in ('muse_pixel.h', 'muse_state.h', 'muse_voice.h', 'muse_vstream.h', 'muse_video.h', 'esp_heap_caps.h', 'esp_timer.h',
                  'freertos/FreeRTOS.h', 'freertos/task.h', 'freertos/timers.h', 'freertos/idf_additions.h'):
         path = stage / name
@@ -554,6 +555,45 @@ class AvatarMotionRuntime(unittest.TestCase):
                     (stage / 'pack.dat').write_bytes(pack)
                     subprocess.run([exe, str(scenario)], check=True, timeout=10,
                         env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:halt_on_error=1'})
+
+    def test_default_file_yields_to_personal_still(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            stage_motion(stage)
+            harness = BUILTIN[:BUILTIN.index('int main(')]
+            harness = harness.replace('if(decoded>=6)selected=MUSE_AVATAR_BUILTIN;', '')
+            harness += r"""
+static const muse_avatar_image_t still = {0};
+const muse_avatar_image_t *muse_avatar_acquire(void) {return decoded>=6 ? &still : NULL;}
+void muse_avatar_release(const muse_avatar_image_t *p) {assert(p==&still);}
+int main(int argc, char **argv) {
+    assert(argc==2);
+    const muse_pose_t pose={.mode=MUSE_MODE_IDLE};
+    muse_avatar_motion_tick(&pose);
+    assert(queued);queued(NULL);queued=NULL;
+    assert(!allocations && !s_frame && !atomic_load(&s_running));
+    if(atoi(argv[1])) {
+        assert(decoded==6 && !atomic_load(&s_failed));
+        muse_avatar_motion_tick(&pose);assert(!queued);
+    } else assert(!decoded && atomic_load(&s_failed));
+    return 0;
+}
+"""
+            (stage / 'test.c').write_text(harness)
+            file = stage / 'potato_pack.dat'
+            motion = stage / 'motion.c'
+            motion.write_text(motion.read_text().replace('/files/potato_pack.dat', str(file)))
+            pack = ROOT / 'avatar/potato_pack.dat'
+            exe = str(stage / 'default')
+            subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
+                '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-ffunction-sections', '-fdata-sections', *LINK_GC,
+                *sanitizer_flags(), '-DMUSE_AVATAR_BUILTIN_MOTION=1', '-DCONFIG_MUSE_AVATAR_FILE_MOTION=1',
+                '-DPACK="%s"' % pack, '-I', tmp, str(stage / 'test.c'), str(MUSE / 'muse_avatar_pack.c'),
+                '-o', exe], check=True)
+            for data, valid in [(None, False), (pack.read_bytes()[:-1], False), (pack.read_bytes(), True)]:
+                if data:
+                    file.write_bytes(data)
+                subprocess.run([exe, str(int(valid))], check=True, timeout=5)
 
     def test_built_in_pack(self):
         """CONFIG_MUSE_AVATAR_ANIMATIONS_PACK: plays for any paired binding, never reads the

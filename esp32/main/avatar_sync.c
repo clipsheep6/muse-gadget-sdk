@@ -21,6 +21,7 @@
 #include "avatar_motion_console.h"
 #endif
 #include "muse_settings.h"
+#include "muse_settings_product.h"
 #include "muse_state.h"
 #include "muse_voice.h"
 #if CONFIG_MUSE_VIDEO
@@ -334,7 +335,12 @@ bool avatar_sync_console(const char *line) {
     }
     if (!strcmp(line, "avatar.source=builtin") || !strcmp(line, "avatar.source=personal")) {
         muse_state_set_asleep(false); muse_state_poke();
-        muse_avatar_select(!strcmp(line, "avatar.source=personal") ? MUSE_AVATAR_PERSONAL : MUSE_AVATAR_BUILTIN);
+        muse_avatar_source_t source = !strcmp(line, "avatar.source=personal") ? MUSE_AVATAR_PERSONAL : MUSE_AVATAR_BUILTIN;
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        /* Keep the Account avatar setting row truthful when the console picks. */
+        muse_settings_set_product_u8("acct_avatar", source == MUSE_AVATAR_PERSONAL);
+#endif
+        muse_avatar_select(source);
         return true;
     }
     if (!strcmp(line, "avatar.refresh")) { muse_avatar_refresh(); return true; }
@@ -1059,7 +1065,21 @@ static void worker_kick(void) {
     }
 }
 void muse_avatar_start(void) {
-    atomic_store(&s_source, muse_settings_avatar_source()); atomic_store(&s_ready, true);
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    /* Account avatar is opt-in (default off): the built-in potato shows and
+     * nothing downloads until the user turns the Account avatar setting on.
+     * The product setting owns the source here, ahead of AUTO_PERSONAL. */
+    atomic_store(&s_source, muse_settings_product_account_avatar() ? MUSE_AVATAR_PERSONAL : MUSE_AVATAR_BUILTIN);
+#else
+    atomic_store(&s_source, muse_settings_avatar_source());
+#if CONFIG_MUSE_AVATAR_AUTO_PERSONAL
+    /* No stored source choice: follow the account avatar once it arrives. The
+     * worker's first pass persists the switch; an explicit choice is kept. */
+    if (atomic_load(&s_source) == MUSE_AVATAR_BUILTIN && !muse_settings_avatar_source_chosen())
+        atomic_store(&s_source, MUSE_AVATAR_PERSONAL);
+#endif
+#endif
+    atomic_store(&s_ready, true);
 #if CONFIG_MUSE_PIXEL_AVATAR
     muse_pixel_avatar_start();
 #endif
