@@ -58,6 +58,7 @@ class LinkOtaTest(unittest.TestCase):
              "-DLINK_FAKE_CUSTOM_CURRENT_TASK=1",
              "-I", str(include), "-I", str(ROOT / "tests/link_fakes"),
              "-I", str(ROOT / "main"), "-I", str(ROOT / "components/muse_image_id/include"),
+             "-I", str(ROOT / "components/muse"),   # ota.c's muse_recovery.h (stubbed without CONFIG_MUSE_RECOVERY)
              *map(str, sources), "-o", str(binary)],
             capture_output=True, text=True,
         )
@@ -105,6 +106,8 @@ class LinkOtaTest(unittest.TestCase):
                 "#define ESP_LOGW ESP_LOGI\n#define ESP_LOGE ESP_LOGI\n"
             )
             sources = [ROOT / "main/ota.c", ROOT / "tests/link_ota_harness.c"]
+            if enabled:   # its downloads; a build without OTA links no HTTP client
+                sources.append(ROOT / "main/https_redirect.c")
             if gadget == "same-board" or (enabled and not gadget):   # a Home Link build checks the model
                 sources.append(ROOT / "components/muse_image_id/muse_image_id.c")
             return self.compile_and_run(sources, tmp)
@@ -120,8 +123,10 @@ class LinkOtaTest(unittest.TestCase):
 
     def test_ota_boot(self) -> None:
         # CONFIG_HOMEHUB_OTA_BOOT: a remote update replies RESTARTING, restarts
-        # and runs first in the next boot; a reset there never repeats it, and
-        # an update that does not install is reported by the next request.
+        # and runs first in the next boot; a reset there never repeats it; an
+        # update that does not install is reported by the next request for the
+        # same URL (another URL runs); and a download that outlasts the boot's
+        # timeout installs nothing.
         for dev in (True, False):
             with self.subTest(dev=dev):
                 self.assertIn("OTA harness passed", self.harness(True, dev, boot=True))
@@ -129,6 +134,8 @@ class LinkOtaTest(unittest.TestCase):
         self.assertIn("OTA harness passed", self.harness(True, gadget="refuse", boot=True))
 
     def test_ota_boot_runs_before_anything_else_takes_memory(self) -> None:
+        # Fork: the OTA-boot memory-order wiring (app_ota_boot, #654) is not
+        # adopted (HOMEHUB_OTA_BOOT off on our boards); the old order stands.
         app = (ROOT / "main/app.c").read_text()
         boot = function_source(app, "void app_run(")
         branch = boot.index("if (ota_boot_requested()) ota_boot_run(join_wifi_for_ota_boot);")
@@ -202,16 +209,18 @@ class LinkOtaTest(unittest.TestCase):
     def test_wifi_ota_downloads_only_over_https(self) -> None:
         # A plain http:// image can be read or swapped on the way. ota_start
         # refuses a URL that isn't https:// at once (REFUSED, no task), and a
-        # download a redirect takes off https before any of its image is read
-        # or written, whether the HTTP client followed the redirect or ESP-IDF
-        # refused it itself. Each refusal logs the URL's host and path only.
+        # redirect whose Location doesn't resolve to an https URL before any
+        # of its image is read or written, and before the HTTP client sees it
+        # (ESP-IDF's own refusal logs the whole Location). A relative Location
+        # resolves against the URL that answered and installs. Each refusal
+        # logs the URL's host and path only.
         out = self.harness(True)
         self.assertIn("OTA harness passed", out)
         plain = [l for l in out.splitlines() if "OTA refused: the URL isn't https://" in l]
-        self.assertEqual(len(plain), 5, out)
+        self.assertEqual(len(plain), 6, out)
         self.assertIn("from ota.example.com:8080/fw/update.bin (query dropped)", plain[0])
         redirects = [l for l in out.splitlines() if "Wi-Fi OTA refused: a redirect left https" in l]
-        self.assertEqual(len(redirects), 3, out)   # off https twice, and two Locations
+        self.assertEqual(len(redirects), 6, out)   # five that don't resolve to https, and two Locations
         self.assertIn("from example.com/update.bin", redirects[0])
         for secret in ("secret-token-value", "sig=", "user:pw", "frag"):
             self.assertNotIn(secret, out)
@@ -314,6 +323,7 @@ int main(void) {
 #include <string.h>
 #include "ota.h"
 #include "app.h"
+#include "https_redirect.h"
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define pdPASS 1
@@ -352,6 +362,7 @@ static char *copy(const char *s) {
     if (++allocation == fail_allocation) return NULL;
     char *p = strdup(s); assert(p); live++; return p;
 }
+static char *open_url(const char *url) { return copy(url); }   /* ota.c's: the URL as opened */
 static void release(void *p) { if (p) { assert(live); live--; free(p); } }
 static void status(const ota_event_t *event, void *user) {
     assert(user == &callbacks && event->result == OTA_RESULT_FAILED); callbacks++;

@@ -24,6 +24,9 @@ typedef int esp_err_t;
 
 #define ESP_OK 0
 #define ESP_FAIL -1
+#ifndef ESP_ERR_NO_MEM
+#define ESP_ERR_NO_MEM 0x101
+#endif
 #define ESP_ERR_HTTP_CONNECT 0x7002              /* connecting failed (the TLS handshake and a proxy's tunnel too) */
 #define ESP_ERR_HTTP_WRITE_DATA 0x7003           /* writing the request failed */
 #define ESP_ERR_HTTP_FETCH_HEADER 0x7004         /* reading the answer's headers failed */
@@ -43,8 +46,9 @@ typedef enum {
     HTTP_EVENT_ERROR = 0,
     HTTP_EVENT_HEADERS_SENT = 2,
     HTTP_EVENT_ON_HEADER = 3,
-    HTTP_EVENT_ON_STATUS_CODE = 5,
     HTTP_EVENT_ON_DATA = 4,
+    HTTP_EVENT_ON_HEADERS_COMPLETE = 5,
+    HTTP_EVENT_ON_STATUS_CODE = 6,
     HTTP_EVENT_REDIRECT = 7,
 } esp_http_client_event_id_t;
 
@@ -92,6 +96,7 @@ int esp_http_client_get_status_code(esp_http_client_handle_t client);
 esp_err_t esp_http_client_cleanup(esp_http_client_handle_t client);
 esp_err_t esp_http_client_get_url(esp_http_client_handle_t client, char *url, int len);
 esp_err_t esp_http_client_set_redirection(esp_http_client_handle_t client);
+esp_err_t esp_http_client_set_url(esp_http_client_handle_t client, const char *url);
 esp_err_t esp_http_client_open(esp_http_client_handle_t client, int write_len);
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t client);
 int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int len);
