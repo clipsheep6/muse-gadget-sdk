@@ -287,8 +287,7 @@ static void face_gesture_cb(lv_event_t *e)
     if (setup_root_up() || muse_ui_dark() || muse_state_asleep() ||
         muse_ui_card_shown() || muse_settings_product_shown() ||
         muse_passcode_ui_covering() || muse_passcode_ui_locked_face() ||
-        muse_menu_is_open() || muse_home_holding() || muse_voice_in_call() ||
-        muse_voice_reply_holds_panel()) return;
+        muse_menu_is_open() || muse_home_holding() || muse_voice_in_call()) return;
     lv_obj_t *active = lv_tileview_get_tile_active(s_tv);
     lv_obj_t *to = NULL;
     if (dir == LV_DIR_LEFT) {
@@ -2847,12 +2846,12 @@ static void hide_hints_under_replies(void)
     add_hides(&s_answers[ANSWER_HEARD], 0);
 }
 
-/* Where a read page may start: under Muse's small picture and the speaker, swollen, centred spk_y from the
- * screen's centre. */
+/* Where a read page may start: under Muse's small picture. The speaker sits at
+ * the bottom (build_answer), clear of the read page however the screen turns. */
 static int read_top_under(int spk_y)
 {
-    int spk_bottom = spk_y + (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
-    return (s_read_art > spk_bottom ? s_read_art : spk_bottom) + 8;
+    (void)spk_y;
+    return s_read_art + 8;
 }
 
 /* Montserrat `base` for a reply page, falling back to what draws the letters
@@ -2997,9 +2996,11 @@ static void layout_read(int size)
 static void build_answer(lv_obj_t *face, int ring_in)
 {
     int spk_r = (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
-    int spk_x = -s_w / 2 + 8 + spk_r, spk_y = -s_h / 2 + 8 + spk_r;
+    /* Bottom-left, clear of the status row and the avatar's face (the old
+     * upper-left sat on both on round panels). */
+    int spk_x = -s_w / 2 + 8 + spk_r, spk_y = s_h / 2 - 8 - spk_r;
     if (muse_board->round) {
-        spk_y = -ring_in * 5 / 8;
+        spk_y = ring_in * 5 / 8;
         int d = ring_in - spk_r - 4;   /* just inside the ring, even when swollen */
         spk_x = -(int)sqrtf((float)(d * d - spk_y * spk_y));
     }
@@ -3085,7 +3086,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
     s_read_art = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
     s_spk_x = spk_x;
     s_spk_y = spk_y;
-    s_read_top = read_top_under(spk_y);
+    s_read_top = s_read_art + 8;   /* speaker moved to the bottom; read text clears the art only */
     layout_read(muse_settings_text_size());
     ESP_LOGI(TAG, "reply pages: %d x %d heard", s_answers[ANSWER_HEARD].cols, s_answers[ANSWER_HEARD].lines);
 
@@ -5776,6 +5777,12 @@ static void update_status(muse_mode_t mode, float now)
             lv_text_get_size(&sz, shown, font, 1, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
             lv_obj_set_style_text_letter_space(s_state_lbl, sz.x <= s_w ? 1 : 0, 0);
         }
+        /* Dedupe: the standby caption below already carries the connection
+         * state; don't repeat it in the top state line over the avatar. */
+        bool dup = mode == MUSE_MODE_IDLE && s_caption_lbl &&
+                   lv_label_get_text(s_caption_lbl) &&
+                   strcmp(lv_label_get_text(s_caption_lbl), shown) == 0;
+        lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, dup);
         lv_label_set_text(s_state_lbl, shown);
         s_shown_name = name;
         s_shown_presence_version = s_presence_version;
