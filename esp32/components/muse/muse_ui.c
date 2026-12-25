@@ -287,7 +287,8 @@ static void face_gesture_cb(lv_event_t *e)
     if (setup_root_up() || muse_ui_dark() || muse_state_asleep() ||
         muse_ui_card_shown() || muse_settings_product_shown() ||
         muse_passcode_ui_covering() || muse_passcode_ui_locked_face() ||
-        muse_menu_is_open() || muse_home_holding() || muse_voice_in_call()) return;
+        muse_menu_is_open() || muse_home_holding() || muse_voice_in_call() ||
+        muse_voice_reply_holds_panel()) return;
     lv_obj_t *active = lv_tileview_get_tile_active(s_tv);
     lv_obj_t *to = NULL;
     if (dir == LV_DIR_LEFT) {
