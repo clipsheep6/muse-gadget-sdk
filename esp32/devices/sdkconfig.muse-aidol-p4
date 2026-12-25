@@ -44,9 +44,10 @@ CONFIG_MUSE_AVATAR_SYNC=y
 CONFIG_MUSE_AVATAR_ANIMATIONS=y
 CONFIG_MUSE_AVATAR_BUILTIN_MOTION=y
 CONFIG_MUSE_AVATAR_AUTO_PERSONAL=y
+# The CJK caption font stays opt-in here (the upstream overlay invariant);
+# board.sh stacks sdkconfig.muse-cjk-noto into this board's base defaults
+# (MUSE_CJK=0 opts out).
 CONFIG_MUSE_UI_LANG_ZH=y
-CONFIG_MUSE_CJK_FONT=y
-CONFIG_MUSE_CJK_FONT_NOTO=y
 # CONFIG_MUSE_AVATAR_FILE_MOTION is not set
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_aidol_p4.csv"
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y

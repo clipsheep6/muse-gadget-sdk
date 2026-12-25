@@ -38,6 +38,23 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# App task stacks in PSRAM (muse_stack.h): the Noise session (12 KB, and the
+# 12 KB internal block held for it from boot), Muse's keeper (6 KB), boot
+# (8 KB) and Wi-Fi scan (4 KB), and the tunnel's send task (4 KB) — about
+# 34 KB of internal RAM back for Wi-Fi, BLE, the display bands and the codecs'
+# DMA, which exhausted the internal DMA heap at audio init (2026-12-21). Code
+# and read-only data run from PSRAM above, so flash writes leave the cache on
+# and these tasks may write NVS; mapping flash would still freeze it, so tasks
+# that can (the musegadgets worker, OTA, the console and input tasks) stay
+# internal. As on the 1.75C.
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+# Setup helper stacks (muse_vm/list_vms/vm_wake 8 KB each, scan/prov/timeouts
+# 4-8 KB) to PSRAM too (helper_task.h, #384): MUSE_STACKS_IN_PSRAM doesn't cover
+# them, and the 8 KB contiguous muse_vm block is what an idle BLE stack starved
+# (#351). Safe here: code+rodata in PSRAM above keeps the cache on for NVS
+# writes, and the otadata commit is handed to an internal-stack task when
+# HELPER_TASK_STACK_IN_PSRAM (app.c commit_pending_image). As on the 1.75C.
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
@@ -85,3 +102,76 @@ CONFIG_PM_PROFILING=y
 # NOTE vs the 1.75C overlay: no CONFIG_ESPTOOLPY_FLASHSIZE override. The 1.75C
 # board carries 32 MB flash; this one carries 16 MB, which is the muse default
 # (partitions_muse.csv needs 16 MB or more).
+
+# Mode B voice replies: Edge TTS streaming provider + TTS policy (P1-T3,
+# FR-01/FR-13). First-use notice gate blocks synthesis until acknowledged.
+CONFIG_MUSE_TTS_EDGE=y
+
+# Mode A (P1, FR-13): Muse native realtime call, optional beside Mode B. The
+# TTS policy's mode gate (Auto/B/A) decides whether a tap places a call; the
+# account's 404 on the first attempt caches the capability (NVS "muse_tts").
+CONFIG_MUSE_REALTIME_VOICE=y
+CONFIG_MUSE_216_AEC_FRONTEND=y
+
+# Product key roles + semantic dispatch (P1-T4, SPEC §5.4): KEY3 talk,
+# BOOT sleep/provisioning/settings, PWR exit talk (never talk).
+CONFIG_MUSE_KEY_ROLES=y
+
+# Feedback contract engine (P1-T5, FR-04): two-tier earcons, Silent/DND,
+# capability fallback ladder (no motor on this board: flash-frame/text).
+CONFIG_MUSE_FEEDBACK=y
+
+# Display state machine + AMOLED burn-in protection (P1-T8, FR-05/FR-16):
+# depth L0/L1/L2 x display power RENDER/HOLD/OFF; explicit upgrade / auto
+# downgrade; talk decoupled from screen-on; factory brightness 70%, static-UI
+# pixel shift, idle auto-dim, timeout screen-off (values 待标定).
+CONFIG_MUSE_DISPLAY_FSM=y
+
+# CONFIG_MUSE_REPLAY is not set
+
+# Pull-down control bar + boundary adjustment (P1-T9, FR-15/16): brightness /
+# reply-volume sliders, mute/DND switches, Settings entry; edge-swipe volume
+# during playback; boundary clamps + earcons; delayed NVS (values 待标定).
+CONFIG_MUSE_CONTROL_UI=y
+
+# Product settings: nine groups + delete scopes (P1-T10, FR-13): voice mode /
+# provider / voice (TTS policy), Silent/DND/earcon persistence, display/wake/
+# network/time/system/privacy groups; phase-2 items gated, two-tap confirms.
+CONFIG_MUSE_SETTINGS_PRODUCT=y
+
+# Status display (P1-T11, FR-14): battery icon + wall clock on the status row;
+# NTP sync + PCF85063 RTC hold (shared I2C 0x51); failed reads show unknown;
+# no valid time shows "--:--". Standby clock stays phase 2 (gate off).
+CONFIG_MUSE_STATUS_BAR=y
+
+# Keep the SDK retry queue in RAM only. Reboot discards unsent notes.
+CONFIG_MUSE_RESEND_NOTES=y
+# CONFIG_MUSE_OFFLINE_QUEUE is not set
+
+# Error recovery prompts (P1-T12, FR-09/10/11): panel fault, update failure /
+# low-battery deferral / rollback notice, classified provisioning failures
+# with the portal probe + MAC display.
+CONFIG_MUSE_RECOVERY=y
+
+# Avatar (P1): account still sync + the official potato character as the
+# default animated avatar. The 192x192 12 fps MAVPK01 pack is read from
+# /files/potato_pack.dat (the files partition is provisioned with it) and
+# plays through the clip worker's PSRAM budget; a synced personal still or
+# clip pack replaces it. MUSE_AVATAR_DEPS follows (littlefs, libwebp).
+# Auto-personal until a source is chosen; account HD motion-pack derivation
+# stays deferred (docs/avatar-sources.md).
+CONFIG_MUSE_AVATAR_SYNC=y
+CONFIG_MUSE_AVATAR_ANIMATIONS=y
+CONFIG_MUSE_AVATAR_BUILTIN_MOTION=y
+# /files is provisioned with potato_pack.dat on this board: keep the pack off
+# the app image (saves ~254 KB of the 4 MiB OTA slot) and read it from LittleFS.
+# The embedded crisp still stays as the unconditional fallback.
+CONFIG_MUSE_AVATAR_FILE_MOTION=y
+CONFIG_MUSE_AVATAR_AUTO_PERSONAL=y
+
+# Chinese UI (P1 UI foundation): the runtime English/Chinese switch (Language
+# in System settings) with the fixed-UI Noto Sans SC subsets at 20/28 px. The
+# 16 px CJK caption font stays opt-in here (the upstream overlay invariant);
+# board.sh stacks sdkconfig.muse-cjk-noto into this board's base defaults
+# (MUSE_CJK=0 opts out), and the local-test overlay gates it back out.
+CONFIG_MUSE_UI_LANG_ZH=y

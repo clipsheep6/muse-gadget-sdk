@@ -39,15 +39,18 @@ CONFIG_HOMEHUB_OTA_ENABLED=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 
 # LVGL avatar and settings UI.
+# The examples and demos are never referenced (0 bytes linked); leaving them
+# out skips 327 compile units.
+CONFIG_LV_BUILD_EXAMPLES=n
+CONFIG_LV_BUILD_DEMOS=n
 CONFIG_LV_OS_FREERTOS=y
 CONFIG_LV_USE_CUSTOM_MALLOC=y
 CONFIG_LV_USE_CLIB_STRING=y
 CONFIG_LV_USE_CLIB_SPRINTF=y
 CONFIG_LV_DEF_REFR_PERIOD=15
 CONFIG_LV_OBJ_STYLE_CACHE=y
-CONFIG_LV_FONT_UNSCII_8=y
-CONFIG_LV_FONT_UNSCII_16=y
-CONFIG_LV_FONT_MONTSERRAT_14=y
+# mont14 is LVGL's default-y but unreferenced (0 bytes linked); unscii unused.
+# CONFIG_LV_FONT_MONTSERRAT_14 is not set
 CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_28=y
@@ -105,6 +108,20 @@ CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
 # the option; other chips ignore it.
 CONFIG_BT_CTRL_BLE_SCAN=n
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
+# Only gap and gatt run beside the custom pairing/setup services; the stock
+# NimBLE services below are unused (0 bytes linked). IDF v6.0.3 compiles their
+# sources unconditionally, so these switches gate the code inside, not TUs.
+CONFIG_BT_NIMBLE_HTP_SERVICE=n
+CONFIG_BT_NIMBLE_TPS_SERVICE=n
+CONFIG_BT_NIMBLE_IAS_SERVICE=n
+CONFIG_BT_NIMBLE_LLS_SERVICE=n
+CONFIG_BT_NIMBLE_BAS_SERVICE=n
+CONFIG_BT_NIMBLE_DIS_SERVICE=n
+CONFIG_BT_NIMBLE_PROX_SERVICE=n
+CONFIG_BT_NIMBLE_ANS_SERVICE=n
+CONFIG_BT_NIMBLE_CTS_SERVICE=n
+CONFIG_BT_NIMBLE_IPSS_SERVICE=n
+CONFIG_BT_NIMBLE_HR_SERVICE=n
 
 # The display, touch and audio drivers need DMA-capable internal RAM, which
 # Link's C5 tuning spends on Wi-Fi speed. Keep Wi-Fi/lwIP hot paths in flash

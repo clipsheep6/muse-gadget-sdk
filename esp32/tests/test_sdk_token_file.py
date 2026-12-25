@@ -54,6 +54,21 @@ class SdkTokenFile(unittest.TestCase):
         for helper, _, _ in HELPERS:
             (self.proj / helper).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / helper, self.proj / helper)
+        # tools/muse/board.sh also runs the token guard and the build gates.
+        # Copy the real token guard (and redact, which it imports) so its
+        # fingerprint output is exercised by the masking test; it only ever
+        # prints the token's length and SHA-256 prefix, never the token.
+        for helper in ("tools/muse/sdk_token_guard.py", "tools/redact.py"):
+            (self.proj / helper).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / helper, self.proj / helper)
+        # The flash/RAM gates and the size trend read a real build's map and
+        # binary, which the stand-in idf.py doesn't produce; stand in for them
+        # (exit 0) like idf.py itself. They carry no token, so the masking
+        # assertions are unaffected.
+        for helper in ("tools/check_memory_budget.py", "tools/check_ram_budget.py",
+                       "tools/check_flash_size.py", "tools/muse/size_trend.py"):
+            (self.proj / helper).parent.mkdir(parents=True, exist_ok=True)
+            (self.proj / helper).write_text("import sys\nsys.exit(0)\n")
         stubs = self.tmp / "stubs"
         stubs.mkdir()
         (stubs / "idf.py").write_text(IDF)

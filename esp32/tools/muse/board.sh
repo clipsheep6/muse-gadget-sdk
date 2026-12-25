@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Build or flash Home Link for one board, or print its build directory (dir):
-#   tools/muse/board.sh build|flash|dir <k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|p4lcd43|tab5|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01> [serial|port]
+#   tools/muse/board.sh build|flash|dir <k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|aidol-p4|p4lcd43|tab5|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01> [serial|port]
 # Logs: muse_build.log and muse_flash.log in the build directory. flash finds
 # the board's port by its USB device (tools/muse/ports.py); with several of a
 # kind attached, pass the one's USB serial number (the MAC on native USB) or its
@@ -42,16 +42,21 @@
 # MUSE_APPS=1 adds devices/sdkconfig.muse-apps (WebAssembly apps: app.run) in
 # build-muse-<profile>-apps/.
 # MUSE_CJK=1 adds devices/sdkconfig.muse-cjk (Chinese, Japanese and Korean
-# captions) in build-muse-<profile>-cjk/.
+# captions) in build-muse-<profile>-cjk/. MUSE_CJK=0 is no CJK: it also opts
+# the Chinese-UI boards (s3-216, aidol-p4) out of their Noto CJK base default.
 # MUSE_AVATAR_RENDERING=1 adds avatar sync and pixel rendering in its own build directory.
 # MUSE_MIRROR=1 adds the cable mirror in build-muse-<profile>-mirror/.
+# MUSE_INCREMENTAL=1 skips the managed_components clean and builds a warm,
+# already-configured build directory with ninja directly (no CMake
+# reconfigure): continuous iteration on ONE board with unchanged sdkconfig
+# only. Switching boards or changing config needs the default path.
 # mosaico (Espressif ESP-Mosaico, ESP32-S31) builds with ESP-IDF master
 # (IDF_EXPORT_S31) and Espressif's esp-mosaico-utils (MOSAICO_UTILS), and
 # flashes through the board's Vibe Mode firmware with their mosaico.py: an
 # ESP-Iris System Update bundle, never esptool (devices/README.md).
 set -uo pipefail
 umask 077   # build outputs, logs and images hold the SDK token: private
-cmd=${1:?build|flash|dir}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|p4lcd43|tab5|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
+cmd=${1:?build|flash|dir}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|aidol-p4|p4lcd43|tab5|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 case $board in
     s3)      profile=waveshare-s3-175c;    target=esp32s3 ;;
@@ -115,6 +120,7 @@ case $board in
     lcd349) profile=waveshare-s3-lcd349; target=esp32s3 ;;
     vn183)   profile=vn-s3-183;            target=esp32s3 ;;
     p4lcd35) profile=waveshare-p4-lcd35;   target=esp32p4 ;;
+    aidol-p4) profile=aidol-p4; target=esp32p4 ;;
     p4lcd43) profile=waveshare-p4-lcd43;   target=esp32p4 ;;
     tab5)    profile=m5stack-tab5;        target=esp32p4 ;;
     rorolee) profile=deotaland-rorolee;    target=esp32s3 ;;
@@ -172,6 +178,13 @@ defaults="sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-$prof
 # A board's own settings for one extra profile, when it has them
 # (devices/sdkconfig.muse-sensecap-watcher-video-ble: watcher-video only).
 [ -n "${extra:-}" ] && [ -f "devices/sdkconfig.muse-$profile-$extra" ] && defaults="$defaults;devices/sdkconfig.muse-$profile-$extra"
+# The Chinese-UI boards ship Noto CJK captions by default (their overlays set
+# MUSE_UI_LANG_ZH): the noto overlay stacks into the base defaults, in the same
+# build directory. An explicit MUSE_CJK takes over (0: no CJK; 1: Unifont below).
+case $profile in
+    waveshare-s3-216|aidol-p4)
+        [ -n "${MUSE_CJK:-}" ] || defaults="$defaults;devices/sdkconfig.muse-cjk-noto" ;;
+esac
 if [ -n "${MUSE_VIDEO:-}" ]; then
     # Wi-Fi video and BLE audio don't fit the S3's internal RAM together.
     [ -z "${gadget:-}" ] || { echo "MUSE_VIDEO is video over Wi-Fi: build $board's Wi-Fi profile (video over BLE: the -video alias)" >&2; exit 2; }
@@ -207,7 +220,7 @@ fi
 if [ -n "${MUSE_APPS:-}" ]; then
     B=$B-apps; defaults="$defaults;devices/sdkconfig.muse-apps"
 fi
-if [ -n "${MUSE_CJK:-}" ]; then
+if [ -n "${MUSE_CJK:-}" ] && [ "${MUSE_CJK}" != 0 ]; then   # MUSE_CJK=0 is no CJK
     B=$B-cjk; defaults="$defaults;devices/sdkconfig.muse-cjk"
 fi
 if [ -n "${MUSE_MIRROR:-}" ]; then
@@ -219,6 +232,10 @@ if [ "${MUSE_AVATAR_RENDERING:-}" = 1 ]; then
 fi
 if [ "${MUSE_BENCH:-}" = 1 ]; then   # only 1: MUSE_BENCH=0 is no bench
     B=$B-bench; defaults="$defaults;devices/sdkconfig.muse-bench"
+fi
+if [ "${MUSE_LOCAL_TEST:-}" = 1 ]; then   # offline audio / UX harness (P1-T15/T16)
+    [ -f "devices/sdkconfig.muse-$profile-localtest" ] || { echo "no local-test overlay for $board" >&2; exit 2; }
+    B=$B-localtest; defaults="$defaults;devices/sdkconfig.muse-$profile-localtest"
 fi
 [ -n "${iris:-}" ] && defaults="$defaults;devices/sdkconfig.muse-$profile-iris"
 if [ -n "${vibe2:-}" ]; then
@@ -285,7 +302,22 @@ if [ "$cmd" = build ]; then
     # start clean and leave nothing behind. Something on the host (an indexer)
     # can recreate files mid-delete, so retry.
     clean() { for _ in 1 2 3; do rm -rf managed_components dependencies.lock 2>/dev/null && return; sleep 1; done; }
-    clean
+    # MUSE_INCREMENTAL=1 is for continuous iteration on ONE board with
+    # unchanged sdkconfig: keep managed_components/dependencies.lock and build
+    # the warm directory with ninja directly (no reconfigure). Switching boards
+    # or changing config (sdkconfig defaults, overlays, SDK token) requires the
+    # default path, or the component manager may fail pruning the other
+    # board's dependencies and ninja would build a stale config. A directory
+    # not yet configured for this target (no build.ninja, e.g. first build or
+    # a Make-generator directory) falls back to the default path.
+    incremental=
+    if [ "${MUSE_INCREMENTAL:-}" = 1 ] && [ -f "$B/build.ninja" ] &&
+        grep -q "^IDF_TARGET:STRING=$target$" "$B/CMakeCache.txt" 2>/dev/null; then
+        incremental=1
+        echo ">> incremental warm build (same-board only)"
+    else
+        clean
+    fi
     mkdir -p $B
     [ -n "$token_file" ] && { defaults="$defaults;$token_file"; echo ">> SDK token from $token_file"; }
     # A build directory keeps the token it was configured with: drop one that
@@ -293,26 +325,80 @@ if [ "$cmd" = build ]; then
     # default), so a changed or removed file is what this build takes.
     want=$(grep -hm1 '^CONFIG_GADGET_SDK_TOKEN=' ${token_file:+"$token_file"} /dev/null || echo 'CONFIG_GADGET_SDK_TOKEN=""')
     if [ -f "$B/sdkconfig" ] && [ "$(grep -m1 '^CONFIG_GADGET_SDK_TOKEN=' "$B/sdkconfig")" != "$want" ]; then
+        # A changed token makes the warm config stale: back to the clean path.
+        [ -z "$incremental" ] || { incremental=; clean; echo ">> SDK token changed: clean build"; }
         awk '/^# default:$/ { if (h) print h; h = $0; next } /^CONFIG_GADGET_SDK_TOKEN=/ { h = ""; next }
              { if (h) print h; h = ""; print } END { if (h) print h }' "$B/sdkconfig" > "$B/sdkconfig.tmp" &&
             mv "$B/sdkconfig.tmp" "$B/sdkconfig"
     fi
-    # The log (and the lines printed from it) has any token masked.
-    idf.py ${preview:-} -B $B -DIDF_TARGET=$target ${iris:-} -DSDKCONFIG=$B/sdkconfig \
-        -DSDKCONFIG_DEFAULTS="$defaults" \
-        build 2>&1 | sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g' > "$log"; rc=${PIPESTATUS[0]}
+    # What a build may say about the token: its length and SHA-256 prefix
+    # (tools/redact.py's fingerprint, the firmware's token_fp_text()), never
+    # the token itself. Fail-open: a fingerprint print never fails the build.
+    python3 tools/muse/sdk_token_guard.py fingerprint --token-file "$token_file" || true
+    # The log (and the lines printed from it) has any token masked. ninja's
+    # own output has no token, but a ninja-triggered CMake reconfigure can
+    # print idf.py-style output, so mask both the same way.
+    if [ -n "$incremental" ]; then
+        ninja -C "$B" 2>&1 | sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g' > "$log"; rc=${PIPESTATUS[0]}
+    else
+        idf.py ${preview:-} -B $B -DIDF_TARGET=$target ${iris:-} -DSDKCONFIG=$B/sdkconfig \
+            -DSDKCONFIG_DEFAULTS="$defaults" \
+            build 2>&1 | sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g' > "$log"; rc=${PIPESTATUS[0]}
+    fi
+    # Internal DIRAM budget gate (CODING_STANDARDS "Memory placement"): used
+    # internal SRAM >60% warns, >75% fails the build (MUSE_DIRAM_WARN_PCT /
+    # MUSE_DIRAM_FAIL_PCT / MUSE_DIRAM_STRICT override). Static creep only;
+    # the board's boot DMA probe covers runtime exhaustion.
+    if [ $rc -eq 0 ] && [ "$target" = esp32s3 ]; then
+        python3 tools/check_memory_budget.py "$B" || rc=1
+    fi
+    # SRAM + PSRAM budget gate (wiki/flash-ram-budget.md): from the map itself,
+    # internal SRAM (IRAM + DRAM statics) >60% warns / >75% fails, PSRAM
+    # (.ext_ram statics + page-aligned XIP copies) >70% warns / >85% fails.
+    # Per-board PSRAM totals from the build sdkconfig (216 8 MB / AIDOL 32 MB).
+    # MUSE_SRAM_WARN_PCT / MUSE_SRAM_FAIL_PCT / MUSE_PSRAM_WARN_PCT /
+    # MUSE_PSRAM_FAIL_PCT / MUSE_RAM_STRICT override. Static only: runtime DMA
+    # and fragmentation still need the board's boot DMA probe (--boot-log
+    # checks a captured log). S3 and P4 layouts; other targets keep the gates above.
+    if [ $rc -eq 0 ] && { [ "$target" = esp32s3 ] || [ "$target" = esp32p4 ]; }; then
+        python3 tools/check_ram_budget.py "$B" || rc=1
+    fi
+    # Flash-size gate: the app binary against its ota_0 (or factory) slot in
+    # the build's partition table: >=90% warns, >=98% fails the build (blocking
+    # flash), larger than the slot is a hard fail. MUSE_FLASH_SIZE_WARN_PCT /
+    # MUSE_FLASH_SIZE_FAIL_PCT override.
+    if [ $rc -eq 0 ]; then
+        python3 tools/check_flash_size.py "$B" || rc=1
+    fi
+    # Local size trend (upstream #660's idea, no third party): record this
+    # build's flash/SRAM/PSRAM and print the delta vs the previous build plus
+    # a dual-board table, to catch sub-threshold creep the absolute gates miss.
+    # FAIL-OPEN: trend reporting never fails the build; the gates above stay
+    # fail-closed. History: build-muse-size-trend/ (gitignored).
+    if [ $rc -eq 0 ]; then
+        python3 tools/muse/size_trend.py record "$B" --board "$board" ||
+            echo ">> size trend unavailable (ignored; the gates above still apply)"
+    fi
     [ $rc -eq 0 ] && [ -n "${iris:-}" ] && { mosaico_fits && mosaico_bundle || rc=1; }
     # BLE builds that take updates over BLE (MCUmgr SMP): the same image in an
     # MCUboot envelope, for the Muse app or tools/mg_ble_client.py dfu.
     if [ $rc -eq 0 ] && grep -q '^CONFIG_MUSE_GADGET_BLE_SMP=y' $B/sdkconfig; then
         python3 tools/muse/mcuboot_wrap.py $B/muse-gadget.bin || rc=1
     fi
-    clean
+    # Incremental keeps the warm state for the next round; the default path
+    # leaves nothing behind for the next board.
+    [ -n "$incremental" ] || clean
     grep -E "error:|undefined reference" "$log" | head -20
     tail -3 "$log"
     [ $rc -eq 0 ] || echo "build log: $log"
     exit $rc
 fi
+# Pre-flash image token check (fail-closed, upstream #826): the image must
+# carry exactly the configured token, or embed none when none is configured,
+# so a stale or wrong-token image is never flashed. A token-bearing image is a
+# secret: never copy it into share/archive dirs (AGENTS.md, Muse Gadgets SDK
+# token). The firmware itself logs no token characters (tests/test_token_logs).
+python3 tools/muse/sdk_token_guard.py image "$B" --token-file "$token_file" || exit 1
 if [ -n "${iris:-}" ]; then
     # Through the board's Vibe Mode firmware, with Espressif's product command:
     # it switches the running app to Vibe Mode over ESP-Iris (or uses Vibe Mode

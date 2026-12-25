@@ -537,9 +537,13 @@ PROFILE_ENV = (("MUSE_VIDEO", "-video"), ("MUSE_CAMERA", "-camera"), ("MUSE_WAKE
 
 def profile_on(var):
     """Whether board.sh takes the build option `var`: MUSE_BENCH, MUSE_AVATAR_RENDERING and
-    MUSE_LOCAL_TEST only at 1, the others when set and not empty."""
+    MUSE_LOCAL_TEST only at 1, MUSE_CJK when set and not 0, the others when set and not empty."""
     value = os.environ.get(var)
-    return value == "1" if var in ("MUSE_BENCH", "MUSE_AVATAR_RENDERING", "MUSE_LOCAL_TEST") else bool(value)
+    if var in ("MUSE_BENCH", "MUSE_AVATAR_RENDERING", "MUSE_LOCAL_TEST"):
+        return value == "1"
+    if var == "MUSE_CJK":
+        return bool(value) and value != "0"
+    return bool(value)
 
 
 def build_dir(key, root=ROOT):
