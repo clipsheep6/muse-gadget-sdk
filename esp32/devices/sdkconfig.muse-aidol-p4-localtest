@@ -1,0 +1,2 @@
+# Enable isolated on-board MIC1/MIC3 calibration and UX checks.
+CONFIG_MUSE_LOCAL_TEST=y
