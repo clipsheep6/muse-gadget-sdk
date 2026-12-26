@@ -6503,12 +6503,15 @@ static void frame_tick_body(void)
     s_avatar_up = true;
 #if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_SYNC
     /* Boot avatar hold: with the personal source selected, keep the canvas
-     * hidden until its own still / clip is published (or the grace ends and
-     * the fallback is the settled picture). No mid-boot flash of the other
-     * source's avatar before the first real frame. */
+     * hidden until its OWN still / clip is published, personal is definitively
+     * unavailable (no binding), or the grace ends and the fallback is the
+     * settled picture. The built-in fallback the motion worker plays while
+     * personal loads never counts as ready, so the first presented frame is
+     * never the built-in waking clip flashing before the personal one. */
     if (s_canvas) {
         bool personal_src = muse_avatar_source() == MUSE_AVATAR_PERSONAL;
         bool have = false;
+        bool unavailable = false;
         if (personal_src) {
             const muse_avatar_image_t *img = muse_avatar_acquire();
             if (img) {
@@ -6516,16 +6519,11 @@ static void frame_tick_body(void)
                 muse_avatar_release(img);
             }
 #if CONFIG_MUSE_AVATAR_ANIMATIONS
-            if (!have && muse_avatar_personal_allowed()) {
-                img = muse_avatar_motion_acquire();
-                if (img) {
-                    have = true;
-                    muse_avatar_release(img);
-                }
-            }
+            if (!have) have = muse_avatar_motion_personal_ready();
+            unavailable = !muse_avatar_personal_allowed();
 #endif
         }
-        if (muse_avatar_boot_hold(personal_src, have,
+        if (muse_avatar_boot_hold(personal_src, have, unavailable,
                                   (esp_timer_get_time() - s_avatar_boot_us) / 1000)) {
             s_avatar_boot_held = true;
             if (!lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
@@ -6538,6 +6536,13 @@ static void frame_tick_body(void)
         if (s_avatar_boot_held) {   /* lift: the face owns the canvas's visibility again */
             s_avatar_boot_held = false;
             face_bg_visibility();
+#if CONFIG_MUSE_PIXEL_AVATAR
+            s_pixel_playback.initialized = false;   /* clip/pixel playback resumes, not a frozen frame */
+#endif
+            /* The first avatar frame goes out whole-frame synced (the panel's
+             * TE-synced flush), never a partial canvas band that flickers/tears. */
+            lv_obj_invalidate(lv_screen_active());
+            lv_obj_invalidate(lv_layer_top());
         }
     }
 #endif

@@ -23,9 +23,17 @@
  * the built-in potato fallback first flashes a different avatar before the
  * personal one settles. While the hold is on the canvas stays hidden (the
  * panel's frame buffers are cleared black at init); it lifts the moment
- * personal content is published, or when the grace runs out and the fallback
- * becomes the settled picture (offline boot with no cache). The built-in
- * source never holds: its still and its clip are the same character.
+ * personal content is published, or when personal is definitively unavailable
+ * (no account binding) or the grace runs out and the fallback becomes the
+ * settled picture (offline boot with no cache). The built-in source never
+ * holds: its still and its clip are the same character.
+ *
+ * have_personal must mean the personal source's OWN content (a personal still
+ * or a personal clip frame), never the built-in fallback the motion worker
+ * plays while personal loads — counting that fallback lifted the hold onto the
+ * built-in waking clip and then flashed to the personal one. personal_unavailable
+ * lifts the hold to the built-in settled picture at once, without waiting the
+ * grace, when personal definitively has nothing to show.
  * Pure decision, no LVGL: host-tested by tests/test_muse_avatar_boot.py.
  */
 
@@ -35,8 +43,8 @@
 #define MUSE_AVATAR_BOOT_GRACE_MS 3000
 
 static inline bool muse_avatar_boot_hold(bool personal_source, bool have_personal,
-                                         int64_t elapsed_ms)
+                                         bool personal_unavailable, int64_t elapsed_ms)
 {
-    return personal_source && !have_personal &&
+    return personal_source && !have_personal && !personal_unavailable &&
            elapsed_ms >= 0 && elapsed_ms < MUSE_AVATAR_BOOT_GRACE_MS;
 }

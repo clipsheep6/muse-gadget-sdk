@@ -186,6 +186,18 @@ const muse_avatar_image_t *muse_avatar_motion_acquire(void) {
     if(f) f->refs++;
     portEXIT_CRITICAL(&s_guard);return f?&f->view:NULL;
 }
+/* The boot hold's readiness signal: a personal clip frame is on show, not the
+ * built-in fallback the worker plays while My Muse has nothing personal yet.
+ * Counting that fallback as ready lifted the hold onto the built-in waking
+ * clip, which then flashed to the personal one (muse_avatar_boot.h). */
+bool muse_avatar_motion_personal_ready(void) {
+    if(!muse_avatar_personal_allowed()) return false;
+    portENTER_CRITICAL(&s_guard);
+    frame_t *f=s_frame;
+    bool ok=atomic_load(&s_enabled) && f && !f->builtin && f->epoch==s_epoch && s_bound;
+    portEXIT_CRITICAL(&s_guard);
+    return ok;
+}
 const muse_avatar_image_t *muse_avatar_motion_setup_idle(void) {
     portENTER_CRITICAL(&s_guard);
     frame_t *f=s_frame;

@@ -38,19 +38,22 @@ HARNESS = r"""
 int main(void)
 {
     /* personal source, nothing published yet: hold through the grace. */
-    printf("p_none_0 %d\n", muse_avatar_boot_hold(true, false, 0));
-    printf("p_none_mid %d\n", muse_avatar_boot_hold(true, false, MUSE_AVATAR_BOOT_GRACE_MS - 1));
+    printf("p_none_0 %d\n", muse_avatar_boot_hold(true, false, false, 0));
+    printf("p_none_mid %d\n", muse_avatar_boot_hold(true, false, false, MUSE_AVATAR_BOOT_GRACE_MS - 1));
     /* personal content published: the hold lifts at once, even at boot. */
-    printf("p_have_0 %d\n", muse_avatar_boot_hold(true, true, 0));
-    printf("p_have_mid %d\n", muse_avatar_boot_hold(true, true, 10));
+    printf("p_have_0 %d\n", muse_avatar_boot_hold(true, true, false, 0));
+    printf("p_have_mid %d\n", muse_avatar_boot_hold(true, true, false, 10));
     /* grace over: the fallback is the settled picture, presented. */
-    printf("p_none_end %d\n", muse_avatar_boot_hold(true, false, MUSE_AVATAR_BOOT_GRACE_MS));
-    printf("p_none_late %d\n", muse_avatar_boot_hold(true, false, MUSE_AVATAR_BOOT_GRACE_MS + 5000));
+    printf("p_none_end %d\n", muse_avatar_boot_hold(true, false, false, MUSE_AVATAR_BOOT_GRACE_MS));
+    printf("p_none_late %d\n", muse_avatar_boot_hold(true, false, false, MUSE_AVATAR_BOOT_GRACE_MS + 5000));
+    /* personal definitively unavailable: lift to the settled built-in at once. */
+    printf("p_unavail_0 %d\n", muse_avatar_boot_hold(true, false, true, 0));
+    printf("p_unavail_mid %d\n", muse_avatar_boot_hold(true, false, true, 10));
     /* built-in source: its still and clip are the same character, never held. */
-    printf("b_none_0 %d\n", muse_avatar_boot_hold(false, false, 0));
-    printf("b_have_0 %d\n", muse_avatar_boot_hold(false, true, 0));
+    printf("b_none_0 %d\n", muse_avatar_boot_hold(false, false, false, 0));
+    printf("b_have_0 %d\n", muse_avatar_boot_hold(false, true, false, 0));
     /* a clock that reads behind the start never holds on a negative age. */
-    printf("p_none_neg %d\n", muse_avatar_boot_hold(true, false, -1));
+    printf("p_none_neg %d\n", muse_avatar_boot_hold(true, false, false, -1));
     return 0;
 }
 """
@@ -78,6 +81,7 @@ class BootHoldTest(unittest.TestCase):
             "p_none_0": "1", "p_none_mid": "1",
             "p_have_0": "0", "p_have_mid": "0",
             "p_none_end": "0", "p_none_late": "0",
+            "p_unavail_0": "0", "p_unavail_mid": "0",
             "b_none_0": "0", "b_have_0": "0",
             "p_none_neg": "0",
         })

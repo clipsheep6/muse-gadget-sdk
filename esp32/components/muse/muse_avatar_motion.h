@@ -18,6 +18,10 @@
  * Built-in source, and while My Muse has no personal still or pack to show. */
 void muse_avatar_motion_tick(const muse_pose_t *pose);
 const muse_avatar_image_t *muse_avatar_motion_acquire(void);
+/* Whether a personal clip frame is published (bound, enabled, not the built-in
+ * fallback): the boot hold's readiness signal, so it never lifts onto the
+ * built-in waking clip and then flashes to the personal one. */
+bool muse_avatar_motion_personal_ready(void);
 /* Setup must never pin a personal or waking frame. Release as usual. */
 const muse_avatar_image_t *muse_avatar_motion_setup_idle(void);
 void muse_avatar_motion_bind(const uint8_t source[32],const uint8_t binding[32]);
