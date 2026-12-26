@@ -636,6 +636,22 @@ void *heap_caps_malloc(size_t size, int caps) {
     return ptr;
 }
 
+// https_redirect.c's URL scratch (url_alloc): PSRAM first, internal on boards
+// without it. Untracked scratch, as the plain malloc it replaced was; a leak
+// still fails the run under LeakSanitizer.
+void *heap_caps_malloc_prefer(size_t size, size_t num, ...) {
+    va_list ap;
+    va_start(ap, num);
+    void *ptr = NULL;
+    for (size_t i = 0; i < num && !ptr; i++) {
+        int caps = va_arg(ap, int);
+        if ((caps & MALLOC_CAP_SPIRAM) && !CONFIG_SPIRAM) continue;
+        ptr = malloc(size);
+    }
+    va_end(ap);
+    return ptr;
+}
+
 bool led_status_display_info(int *width, int *height) {
     *width = g_width;
     *height = HEIGHT;

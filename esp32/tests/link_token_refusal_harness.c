@@ -234,6 +234,9 @@ static void ui_set_status(const char *status) { snprintf(s_status, sizeof(s_stat
 static void ui_set_ble(const char *s) { (void)s; }
 static void ui_set_vm(const char *s) { (void)s; }
 static void ble_server_send_status(const char *s) { (void)s; }
+/* The controller always starts here (start_ble_setup_server_if_needed is a
+ * counting fake): open_setup_window's start-failure guard never trips. */
+static bool ble_server_is_started(void) { return true; }
 static void ble_server_stop_advertising(bool full) { (void)full; }
 static void ble_server_set_companion_advertising(bool on) { (void)on; }
 static void ble_coex_set_active(bool on) { (void)on; }

@@ -72,7 +72,12 @@ class VersionCmakeTest(unittest.TestCase):
         script.write_text(f'cmake_minimum_required(VERSION 3.16)\n'  # IN_LIST (CMP0057) before CMake 4
                           f'set(GADGET_SOURCE_DIR "{self.repo}")\n'
                           f'include("{ROOT / "cmake" / "version.cmake"}")\n{body}\n')
-        proc = subprocess.run(["cmake", "-P", str(script)], text=True,
+        # message() colorizes under CLICOLOR_FORCE (the shell environment sets
+        # it); the version string itself never carries ANSI escapes.
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLICOLOR_FORCE", "FORCE_COLOR", "CLICOLOR")}
+        env["CMAKE_COLOR_DIAGNOSTICS"] = "OFF"
+        proc = subprocess.run(["cmake", "-P", str(script)], text=True, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc.stderr.strip()   # message() goes to stderr

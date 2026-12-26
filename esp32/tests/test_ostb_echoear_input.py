@@ -48,6 +48,7 @@ static struct {
     bool keyboard, touch_talk;
     int (*audio_init)(void), (*mic_init)(void);
     bool pairing_on_screen, app_touch_exit;
+    bool talk_wake_only;   /* EchoEar talks on the waking press: not a wake-only board */
 } board = {.talk_button = "screen", .touch_talk = true, .audio_init = fake_audio};
 typedef int lv_event_t;
 #define LV_EVENT_PRESSED 1
@@ -83,9 +84,7 @@ static int64_t esp_timer_get_time(void) { return 1; }
 static void muse_menu_key(int key) { (void)key; }
 static void set_asleep(bool sleep, const char *why) { (void)sleep; (void)why; }
 static void post(int type, bool wake) { (void)wake; if (type==MUSE_PTT_DOWN) down++; else up++; }
-static bool s_touch_talk_down;
-static int swipe_updates;
-static void update_tileview_swipe(void) { swipe_updates++; }
+static bool s_touch_talk_down;   /* the tileview's swipe gate reads it (muse_ui.c): no page swipe while held */
 typedef enum { PAIR_OK_NONE, PAIR_OK_SETUP, PAIR_OK_UPDATE } pair_ok_t;   /* whose Confirm (muse_ui.c) */
 static pair_ok_t s_pair_ok;
 /* The press sources (test_mg_ble, test_touch_privacy cover them): a finger on the panel here. */
@@ -135,10 +134,10 @@ int main(void) {
     assert(confirmed==1 && down==2 && up==2 && !s_talk_down);
     pending_pair=false;
     lv_event_t event=LV_EVENT_PRESSED;on_touch_mic(&event);
-    assert(s_touch_talk_down && swipe_updates==1);   /* no tile swipe while held */
+    assert(s_touch_talk_down);   /* the swipe gate's flag: no tile swipe while held */
     talk_button(atomic_exchange(&s_touch_talk_events,0));assert(down==3 && s_talk_down);
     event=LV_EVENT_PRESS_LOST;on_touch_mic(&event);
-    assert(!s_touch_talk_down && swipe_updates==2);
+    assert(!s_touch_talk_down);
     talk_button(atomic_exchange(&s_touch_talk_events,0));assert(up==3 && !s_talk_down);
     event=LV_EVENT_PRESSED;on_touch_mic(&event);
     event=LV_EVENT_RELEASED;on_touch_mic(&event);
