@@ -118,8 +118,6 @@ static const muse_lang_entry_t ZH_MESSAGES[] = {
     /* Buttons and power */
     { "Speaker on", "扬声器已开启" },
     { "Speaker off", "扬声器已关闭" },
-    { "Hold to mute", "长按静音" },
-    { "Hold to unmute", "长按取消静音" },
     { "Hold to power off", "长按关机" },
     { "Goodbye!", "下次见！" },
     { "Couldn't power off", "暂时无法关机" },

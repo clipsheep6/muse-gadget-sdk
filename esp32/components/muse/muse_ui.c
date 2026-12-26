@@ -170,10 +170,7 @@ static const char *TAG = "muse_ui";
 #define ART_BLANK_ROWS 3        /* Muse's art never reaches the grid's bottom rows */
 #define MINI_CELL_PX 2          /* Muse's grid cells over a reply that's read */
 #define ANSWER_MS 300           /* Muse making room for a reply, and back */
-#define SPEAKER_PX 64
-#define SPEAKER_GROW_PX 8       /* how much the speaker button swells while held */
-#define SPEAKER_TOUCH_PX 12     /* past its circle, a fingertip still presses it */
-#define SPEAKER_HOLD_MS 400     /* LVGL's long press */
+#define SPEAKER_TOUCH_PX 12     /* past the compact status-row icon, a fingertip still presses it */
 #define VOLUME_HINT_HOLD_MS 450
 #define VOLUME_HINT_FADE_MS 250
 
@@ -190,6 +187,7 @@ static const char *TAG = "muse_ui";
 #define COLOR_METER_OFF MUSE_UI_COL_TRACK
 #define COLOR_ACCENT MUSE_UI_COL_ACCENT
 #define COLOR_LIT MUSE_UI_COL_TEXT
+#define COLOR_DANGER MUSE_UI_COL_DANGER
 #else
 #define COLOR_DIM 0x8b84a8
 #define COLOR_CAPTION 0xd8d2ff
@@ -197,6 +195,7 @@ static const char *TAG = "muse_ui";
 #define COLOR_METER_OFF 0x1d1733
 #define COLOR_ACCENT 0xa77dff
 #define COLOR_LIT 0xf2efff
+#define COLOR_DANGER 0xff5c5c
 #endif
 #define COLOR_DOT_OFF 0x464646   /* white on, #464646 off */
 #define COLOR_DOT_ON 0xffffff
@@ -1016,7 +1015,6 @@ static int s_page_for = -1;     /* the layout the reply's page is sized for */
 static int s_read_size = -1;    /* the Text size the read layout is built for */
 static int s_read_top, s_ring_in;   /* where a read page may start, and the ring's inner edge */
 static int s_read_art;          /* the bottom of Muse's small picture over a read page */
-static int s_spk_x, s_spk_y;    /* the speaker's own place, from the screen's centre (build_answer) */
 static int s_big_y;             /* Muse's centre at full size */
 static int s_muse_y;            /* and now */
 static bool s_muse_up;          /* long layout: up out of the reply's way */
@@ -2299,79 +2297,44 @@ static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
 
 static void show_speaker(bool on)
 {
-    /* Off is the one that stands out, like a lit flashlight button. */
-    /* Muted: #8E2426, darker than the mic ring's red. */
-    muse_theme_set_style_bg_color(s_speaker, lv_color_hex(on ? COLOR_METER_OFF : 0x8e2426), 0);
-    muse_theme_set_style_text_color(s_speaker_icon, lv_color_hex(on ? COLOR_DIM : 0xffffff), 0);
+    /* Off is the one that stands out: the muted glyph in the danger color. */
+    muse_theme_set_style_text_color(s_speaker_icon, lv_color_hex(on ? COLOR_DIM : COLOR_DANGER), 0);
     lv_label_set_text(s_speaker_icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
     s_shown_speaker = on;
 }
 
-static void set_speaker_size(void *obj, int32_t px)
-{
-    lv_obj_set_size(obj, px, px);
-}
-
-/* Swells over the long press, so the toggle lands as it reaches full size. */
-static void speaker_grow(bool grow)
-{
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_speaker);
-    lv_anim_set_exec_cb(&a, set_speaker_size);
-    lv_anim_set_values(&a, lv_obj_get_width(s_speaker), SPEAKER_PX + (grow ? SPEAKER_GROW_PX : 0));
-    lv_anim_set_duration(&a, grow ? SPEAKER_HOLD_MS : 150);
-    lv_anim_start(&a);
-}
-
-/* Touch and hold to toggle, like the lock screen's flashlight; a tap only says so. */
+/* Tap toggles the mute; a long press shows the volume (the same hint the
+ * swipe and the Settings slider show). */
 static void on_speaker_event(lv_event_t *e)
 {
     bool on = muse_settings_speaker_on();
-    bool idle = muse_state_mode(NULL) == MUSE_MODE_IDLE;   /* don't cover a reply's captions */
     switch (lv_event_get_code(e)) {
-    case LV_EVENT_PRESSED:
-        speaker_grow(true);
-        break;
-    case LV_EVENT_LONG_PRESSED:
+    case LV_EVENT_SHORT_CLICKED:
         muse_settings_set_speaker_on(!on);
         show_speaker(!on);
-        if (idle) {
-            muse_state_set_hint(on ? "Speaker off" : "Speaker on");
+        if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {   /* don't cover a reply's captions */
+            muse_state_set_hint(!on ? "Speaker off" : "Speaker on");
         }
         break;
-    case LV_EVENT_SHORT_CLICKED:
-        if (idle) {
-            muse_state_set_hint(on ? "Hold to mute" : "Hold to unmute");
-        }
-        break;
-    case LV_EVENT_RELEASED:
-    case LV_EVENT_PRESS_LOST:
-        speaker_grow(false);
+    case LV_EVENT_LONG_PRESSED:
+        muse_ui_show_volume_hint(on ? muse_settings_volume() : 0);
         break;
     default:
         break;
     }
 }
 
-/* Upper left by the status icons, where a thumb finds it without covering the reply. */
-static void build_speaker(lv_obj_t *face, int x, int y)
+/* The status row's own speaker control (build_face): a compact icon beside
+ * the connectivity glyphs, the same place on every panel — never over the
+ * caption or the avatar. Replaces the old floating circle. */
+static void build_speaker(lv_obj_t *status)
 {
-    s_speaker = lv_obj_create(face);
-    lv_obj_remove_style_all(s_speaker);
-    lv_obj_set_size(s_speaker, SPEAKER_PX, SPEAKER_PX);
-    lv_obj_set_style_radius(s_speaker, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(s_speaker, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(s_speaker, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_ext_click_area(s_speaker, SPEAKER_TOUCH_PX);   /* a fingertip is bigger than the circle */
-    static const lv_event_code_t EVENTS[] = { LV_EVENT_PRESSED, LV_EVENT_LONG_PRESSED, LV_EVENT_SHORT_CLICKED,
-                                              LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST };
-    for (size_t i = 0; i < sizeof(EVENTS) / sizeof(EVENTS[0]); i++) {
-        lv_obj_add_event_cb(s_speaker, on_speaker_event, EVENTS[i], NULL);
-    }
-    s_speaker_icon = make_label(s_speaker, &lv_font_montserrat_28, COLOR_DIM);
-    lv_obj_center(s_speaker_icon);
-    lv_obj_align(s_speaker, LV_ALIGN_CENTER, x, y);
+    s_speaker = make_label(status, FACE_FINE, COLOR_DIM);
+    s_speaker_icon = s_speaker;
+    lv_obj_add_flag(s_speaker, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(s_speaker, SPEAKER_TOUCH_PX);   /* a fingertip is bigger than the glyph */
+    lv_obj_add_event_cb(s_speaker, on_speaker_event, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_speaker, on_speaker_event, LV_EVENT_LONG_PRESSED, NULL);
     show_speaker(muse_settings_speaker_on());
 }
 
@@ -2492,7 +2455,6 @@ static void set_answer(int which)
         lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, l || face_bg_up() || !avatar_enabled());
         lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, false);
     }
-    if (s_speaker) lv_obj_set_flag(s_speaker, LV_OBJ_FLAG_HIDDEN, l != NULL);
 #else
     move_muse(l ? l->px : s_canvas_px, l ? l->y : s_big_y);
 #endif
@@ -2853,14 +2815,6 @@ static void hide_hints_under_replies(void)
     add_hides(&s_answers[ANSWER_HEARD], 0);
 }
 
-/* Where a read page may start: under Muse's small picture. The speaker sits at
- * the bottom (build_answer), clear of the read page however the screen turns. */
-static int read_top_under(int spk_y)
-{
-    (void)spk_y;
-    return s_read_art + 8;
-}
-
 /* Montserrat `base` for a reply page, falling back to what draws the letters
  * it lacks: the screen language's, then the caption's CJK, accented ones or
  * emoji. `copy` holds the fonts when it needs its own: the base's, and the
@@ -2997,20 +2951,12 @@ static void layout_read(int size)
 /*
  * The answer layouts, both with Muse centred. Heard: Muse a size smaller,
  * where it was if there's room, over three lines at the bottom. Read: Muse
- * small under the status line, and under it and the speaker button the
- * biggest page of reply text that fits inside the ring.
+ * small under the status line, and under it the biggest page of reply text
+ * that fits inside the ring. The speaker control is a status-row icon
+ * (build_speaker), so no reply layout works around it.
  */
 static void build_answer(lv_obj_t *face, int ring_in)
 {
-    int spk_r = (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
-    /* Bottom-left, clear of the status row and the avatar's face (the old
-     * upper-left sat on both on round panels). */
-    int spk_x = -s_w / 2 + 8 + spk_r, spk_y = s_h / 2 - 8 - spk_r;
-    if (muse_board->round) {
-        spk_y = ring_in * 5 / 8;
-        int d = ring_in - spk_r - 4;   /* just inside the ring, even when swollen */
-        spk_x = -(int)sqrtf((float)(d * d - spk_y * spk_y));
-    }
     const lv_font_t *font = caption_font();
     int cw = lv_font_get_glyph_width(font, 'M', ' ');
     int pitch = lv_font_get_line_height(font) + CAPTION_LINE_SPACE;
@@ -3091,9 +3037,7 @@ static void build_answer(lv_obj_t *face, int ring_in)
     l->y = status_bottom + 2 + l->px / 2;   /* its sparkles clear of the status line */
     l->align = LV_TEXT_ALIGN_CENTER;
     s_read_art = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
-    s_spk_x = spk_x;
-    s_spk_y = spk_y;
-    s_read_top = s_read_art + 8;   /* speaker moved to the bottom; read text clears the art only */
+    s_read_top = s_read_art + 8;   /* read text clears the art only */
     layout_read(muse_settings_text_size());
     ESP_LOGI(TAG, "reply pages: %d x %d heard", s_answers[ANSWER_HEARD].cols, s_answers[ANSWER_HEARD].lines);
 
@@ -3108,10 +3052,6 @@ static void build_answer(lv_obj_t *face, int ring_in)
     lv_obj_align(s_review_position, LV_ALIGN_BOTTOM_MID, 0, -30);
     lv_obj_add_flag(s_review_position, LV_OBJ_FLAG_HIDDEN);
 #endif
-
-    if (muse_board->touch && !muse_board->rim_controls && !s_home) {
-        build_speaker(face, spk_x, spk_y);
-    }
 
     /* Out of the way while a page is up: the mode name, where Muse was. On
      * the home those stay hidden; set_answer() hides its chrome instead. */
@@ -3633,6 +3573,9 @@ static void build_screen(void)
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->round ? 20 : 12);
 #endif
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, FACE_FINE, COLOR_DIM) : NULL;
+    if (muse_board->touch && !muse_board->rim_controls && muse_board->audio_init && !s_home) {
+        build_speaker(status);   /* the compact speaker control, first in the status row on every panel */
+    }
 #if CONFIG_MUSE_STATUS_BAR
     if (s_mute_icon) {
         lv_obj_add_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN);   /* only muted / playing earns the slot */
@@ -3805,9 +3748,6 @@ static void build_screen(void)
 #if CONFIG_MUSE_LATIN_FONT
             muse_state_set_latin_page(w / lv_font_get_glyph_width(&muse_font_latin_16, 'M', ' '), lines);
 #endif
-            if (muse_board->touch) {
-                build_speaker(face, s_w / 2 - 96, s_h / 2 - 75);   /* in the bottom strip, left of the key hints */
-            }
         }
 
         s_bar = lv_obj_create(face);
@@ -5148,9 +5088,10 @@ static void update_chrome(float now)
     if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
-    if (s_mute_icon) {   /* speaker_volume 0, or Muse's sound playing, for as long as it lasts (the home has its own row) */
+    if (s_mute_icon) {   /* Muse's sound playing; the mute itself is the speaker control's glyph where there is one */
         bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
-        const char *mute = muted ? LV_SYMBOL_MUTE : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
+        const char *mute = muted ? (s_speaker ? "" : LV_SYMBOL_MUTE)
+                                 : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
         lv_obj_set_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN, !mute[0]);   /* no empty flex slot */
         if (strcmp(mute, lv_label_get_text(s_mute_icon)) != 0) {
             lv_label_set_text(s_mute_icon, mute);
@@ -6807,52 +6748,6 @@ static int hint_line_w(int w, int y1, int y2)
     return w > 0 ? w : 0;
 }
 
-/* The speaker centred at (x, y) from the screen's centre keeps the reach of a touch on it (build_speaker) RIM_CLEAR
- * px from both button hints. */
-static bool speaker_clear(int x, int y)
-{
-    const int r = SPEAKER_PX / 2 + SPEAKER_TOUCH_PX;
-    const lv_area_t reach = { s_w / 2 + x - r, s_h / 2 + y - r, s_w / 2 + x + r - 1, s_h / 2 + y + r - 1 };
-    lv_obj_t *const hints[] = { s_mic_icon, s_aux_icon };
-    for (size_t i = 0; i < 2; i++) {
-        if (hints[i]) {
-            lv_area_t a = tile_coords(hints[i]);
-            if (areas_near(&a, &reach, RIM_CLEAR)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-/* The speaker with the hints turned: in its own place, upper left, while that keeps clear of both; else mirrored
- * (the hints on the left); else, on a round face, lower down the ring's left edge until it is (the hints along the
- * top). A read page starts below it. */
-static void orient_speaker(void)
-{
-    int x = s_spk_x, y = s_spk_y;
-    if (!speaker_clear(x, y)) {
-        if (speaker_clear(-x, y)) {
-            x = -x;
-        } else if (muse_board->round) {
-            const int d = s_ring_in - (SPEAKER_PX + SPEAKER_GROW_PX) / 2 - 4;   /* as build_answer: inside the ring */
-            while (y < 0 && !speaker_clear(x, y)) {
-                y += 4;
-                x = -(int)sqrtf((float)(d * d - y * y));
-            }
-        }
-    }
-    lv_obj_align(s_speaker, LV_ALIGN_CENTER, x, y);
-    int top = read_top_under(y);
-    if (top != s_read_top) {
-        s_read_top = top;
-        layout_read(s_read_size);
-        if (s_page_for == ANSWER_READ) {
-            s_page_for = -1;   /* its pages wrap again for the new page */
-        }
-    }
-}
-
 /* The picture holds still: the screen dark, a reply up or Muse busy, a call (a realtime voice call or a Live call),
  * a finger down, and anything showing or about to show that takes a tap or a code: the pairing confirm, the update
  * prompt, a card (s_pair) or the passcode keypad (sync_card's), and Wi-Fi setup from a phone. Their presses count
@@ -6885,9 +6780,6 @@ static void orient_screen(void)
     orient_hint(s_mic_icon, &muse_board->talk_hint, next);
     orient_hint(s_aux_icon, &muse_board->aux_hint, next);
     lv_obj_update_layout(lv_screen_active());
-    if (s_speaker) {
-        orient_speaker();
-    }
     if (s_caption_lbl && !s_small && !s_home) {
         /* The caption's two lines (build_face) clear of a hint turned onto its rows. */
         lv_area_t c = tile_coords(s_caption_lbl);
