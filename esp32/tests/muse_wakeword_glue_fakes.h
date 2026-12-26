@@ -82,3 +82,4 @@ bool muse_settings_wakeword_on(void);
 void muse_settings_set_wakeword_on(bool on);
 void muse_voice_seed_preroll(const int16_t *pcm, size_t frames);
 bool muse_voice_resting(void);
+bool muse_voice_capture_blocked(void);

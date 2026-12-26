@@ -96,6 +96,7 @@ bool muse_settings_wakeword_on(void) { return saved_on; }
 void muse_settings_set_wakeword_on(bool on) { saved_on = on; }
 void muse_voice_seed_preroll(const int16_t *pcm, size_t frames) { (void)pcm; (void)frames; }
 bool muse_voice_resting(void) { return false; }
+bool muse_voice_capture_blocked(void) { return false; }
 static int64_t now_us;
 int64_t esp_timer_get_time(void) { return now_us; }
 
