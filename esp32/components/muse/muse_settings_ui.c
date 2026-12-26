@@ -16,6 +16,7 @@
 
 #include "muse_theme_lvgl.h"
 #include "muse_settings_ui.h"
+#include "muse_settings_ui_palette.h"   /* product builds theme the delegated Wi-Fi page too */
 #include "muse_settings_card.h"
 #include "muse_restart.h"
 
@@ -229,14 +230,10 @@ static void scale_geometry(void)
     s_bt_onoff = s_menu_factor > 1.0 && (nc.x > room || nc.x > s_value_w);
 }
 
-#define COLOR_TEXT 0xf2efff
-#define COLOR_DIM 0x8b84a8
-#define COLOR_CARD 0x1a1530
-#define COLOR_CARD_PRESSED 0x2e2552
-#define COLOR_ACCENT 0xa77dff
-#define COLOR_OK 0x6ff0bf
-#define COLOR_WARN 0xffb45c
-#define COLOR_DANGER 0xff5c5c
+/* The palette lives in muse_settings_ui_palette.h: under
+ * CONFIG_MUSE_SETTINGS_PRODUCT the baseline pages (the Wi-Fi scan/join/forget
+ * page the product Network group delegates to) render in the product theme,
+ * not the upstream blue-purple. */
 
 typedef void (*text_done_cb_t)(const char *text);
 
@@ -816,7 +813,7 @@ static lv_obj_t *switch_row(lv_obj_t *list, const char *text, bool on, lv_event_
         wraps(t, 1);   /* its width: the flex grow's */
         lv_obj_set_size(sw, 44, 24);
     }
-    muse_theme_set_style_bg_color(sw, lv_color_hex(0x3a3358), LV_PART_MAIN);
+    muse_theme_set_style_bg_color(sw, lv_color_hex(COLOR_SWITCH_TRACK), LV_PART_MAIN);
     muse_theme_set_style_bg_color(sw, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
     if (on) {
         lv_obj_add_state(sw, LV_STATE_CHECKED);
@@ -869,7 +866,7 @@ static lv_obj_t *slider(lv_obj_t *list, const char *text, int lo, int hi, int va
     lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 40);
     lv_slider_set_range(s, lo, hi);
     lv_slider_set_value(s, value, LV_ANIM_OFF);
-    muse_theme_set_style_bg_color(s, lv_color_hex(0x2a2345), LV_PART_MAIN);
+    muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_SLIDER_TRACK), LV_PART_MAIN);
     muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
     muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_TEXT), LV_PART_KNOB);
     lv_obj_set_style_pad_all(s, 6, LV_PART_KNOB);
@@ -2275,7 +2272,7 @@ static void build_sound_page(lv_obj_t *tile)
     lv_obj_set_size(s_mic_bar, lv_pct(94), 10);
     lv_obj_align(s_mic_bar, LV_ALIGN_TOP_MID, 0, 26);
     lv_bar_set_range(s_mic_bar, 0, 60);   /* -70..-10 dBFS */
-    muse_theme_set_style_bg_color(s_mic_bar, lv_color_hex(0x2a2345), LV_PART_MAIN);
+    muse_theme_set_style_bg_color(s_mic_bar, lv_color_hex(COLOR_SLIDER_TRACK), LV_PART_MAIN);
     lv_obj_set_style_anim_duration(s_mic_bar, 80, 0);
     if (muse_board->epaper) {
         lv_obj_add_flag(meter, LV_OBJ_FLAG_HIDDEN);
@@ -2893,7 +2890,7 @@ static void build_pass_page(lv_obj_t *tile)
     }
     s_pass_sw = lv_switch_create(c);
     lv_obj_set_size(s_pass_sw, 60, 32);
-    lv_obj_set_style_bg_color(s_pass_sw, lv_color_hex(0x3a3358), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_pass_sw, lv_color_hex(COLOR_SWITCH_TRACK), LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_pass_sw, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_add_state(s_pass_sw, LV_STATE_CHECKED);
     lv_obj_add_event_cb(s_pass_sw, on_pass_sw, LV_EVENT_VALUE_CHANGED, NULL);
@@ -3321,7 +3318,7 @@ static lv_obj_t *step_button(lv_obj_t *parent, const char *sym, intptr_t d)
     lv_obj_set_size(b, s_row_h - 12, s_row_h - 12);
     lv_obj_set_style_radius(b, s_radius / 2 + 2, 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(0x3a3358), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_SWITCH_TRACK), 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_CARD_PRESSED), LV_STATE_PRESSED);
     lv_obj_t *l = label(b, s_font_label, COLOR_TEXT, sym);
     lv_obj_center(l);

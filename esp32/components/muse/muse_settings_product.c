@@ -1140,7 +1140,10 @@ static void on_wifi_manage(lv_event_t *e)
 {
     (void)e;
     muse_settings_product_close();
-    muse_ui_goto("settings/wifi");   /* the baseline Wi-Fi page: scan / join / forget */
+    /* Product overlay + baseline delegation: the scan/join/forget page stays
+     * the baseline's (muse_settings_ui.c), themed with the product palette
+     * through muse_settings_ui_palette.h — no upstream blue-purple. */
+    muse_ui_goto("settings/wifi");
 }
 
 /* ---- Network group: the offline pending-message list (P1-T12, SPEC §8.5) ---- */
