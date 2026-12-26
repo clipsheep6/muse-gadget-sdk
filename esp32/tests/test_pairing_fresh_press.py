@@ -109,7 +109,7 @@ static struct {
     void (*keys_stale)(void);   /* a called-off low-battery power-off's (keys_of_unknown_age): none here */
     bool (*display_lock)(int timeout_ms);
     void (*display_unlock)(void);
-    bool pairing_on_screen, app_touch_exit;
+    bool pairing_on_screen, app_touch_exit, talk_wake_only;
 } board = {
     .mic_init = fake_mic, .talk_button = "boot",
     .display_lock = fake_display_lock, .display_unlock = fake_display_unlock }, *muse_board = &board;
@@ -4346,9 +4346,9 @@ static int fake_touch_read(int16_t *x, int16_t *y) {
     *x = finger_x; *y = finger_y;
     return finger;
 }
-static struct { int (*audio_init)(void), (*mic_init)(void); bool touch_talk, touch; const char *talk_button; int frame_ms;
+static struct { int (*audio_init)(void), (*mic_init)(void); bool touch_talk, touch, talk_wake_only; const char *talk_button; int frame_ms;
                 int (*touch_read)(int16_t *, int16_t *); }
-    board = {nullptr, fake_mic, true, true, "talk", 250, fake_touch_read}, *muse_board = &board;
+    board = {nullptr, fake_mic, true, true, false, "talk", 250, fake_touch_read}, *muse_board = &board;
 static muse_power_t muse_state_power(void) { return {-1, true, false}; }
 static muse_mode_t muse_state_mode(float *t) { if (t) *t = 0; return MUSE_MODE_IDLE; }
 static float muse_state_progress(void) { return 0; }

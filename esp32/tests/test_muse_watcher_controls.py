@@ -336,7 +336,7 @@ static const struct {
     int (*audio_init)(void), (*mic_init)(void);
     bool keyboard;
     const char *talk_button;
-    bool pairing_on_screen, app_touch_exit;
+    bool pairing_on_screen, app_touch_exit, talk_wake_only;
 } board = {
     .audio_init = fake_audio, .talk_button = "wheel" }, *muse_board = &board;
 enum { MUSE_MENU_SELECT };
