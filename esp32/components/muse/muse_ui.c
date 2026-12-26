@@ -6547,10 +6547,14 @@ static void frame_tick_body(void)
         update_status(mode, now);
         return;
     }
-    /* R3: when another tile (Settings/Status) owns the screen the avatar
-     * canvas is off-screen; skip its per-frame decode (PSRAM bandwidth) and
-     * clear once so returning to the face re-renders. */
-    if (s_tv && !face_shown()) {
+    /* R3: when another tile (Settings/Status) owns the screen, or the opaque
+     * product Settings overlay covers the face tile, the avatar canvas is not
+     * visible; skip its per-frame decode (PSRAM bandwidth) and full-screen
+     * invalidate, and clear once so returning to the face re-renders. Without
+     * the overlay case the face kept decoding beneath the opaque Settings
+     * overlay every frame, dropping its refresh to ~30-40 fps while
+     * provisioning (which returns before this) held 50-60. */
+    if (s_tv && (!face_shown() || muse_settings_product_shown())) {
         update_status(mode, now);
         if (!s_avatar_paused) {
             s_avatar_paused = true;

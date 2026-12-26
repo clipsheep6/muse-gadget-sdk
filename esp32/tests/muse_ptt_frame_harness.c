@@ -73,6 +73,19 @@ bool muse_voice_reply_waiting(void) { return reply_waiting; }
 muse_voice_view_t muse_voice_call_view(void) { return view; }
 void muse_pixel_render(const muse_pose_t *pose) { rendered=*pose; }
 static void avatar_gate_apply(void) {}   /* the production frame tick's avatar gate (muse_ui.c) */
+/* The mode-edge motions and the notices: face animations this harness doesn't draw. */
+static void talk_tick(void) {}
+static void error_dip(void) {}
+static void goodbye_set(bool on) { (void)on; }
+static void notices_tick(muse_mode_t m) { (void)m; }
+static bool face_shown(void) { return true; }   /* the face tile is the active one here */
+bool muse_settings_product_shown(void) { return false; }   /* no product overlay in this harness */
+static bool s_avatar_paused, s_cells_valid;
+static void *s_canvas;
+static void lv_obj_invalidate(void *obj) { (void)obj; }
+bool muse_state_caption(char *out, size_t out_len, uint32_t *version) {
+    (void)out_len; (void)version; out[0] = '\0'; return false;
+}
 
 /* The test runner copies the complete production frame_tick function here. */
 #include "muse_ptt_frame.inc"
