@@ -86,6 +86,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_passcode_ui.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
+#include "muse_avatar_boot.h"
 #if CONFIG_MUSE_UI_THEME
 #include "muse_avatar_theme.h"
 #include "muse_theme_lvgl.h"
@@ -918,6 +919,12 @@ static bool face_bg_up(void)
  * avatar. NULL gate keeps upstream. Read on the LVGL task only. */
 static bool (*s_avatar_gate)(void);
 static bool s_avatar_gate_on = true;   /* last applied gate state */
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_SYNC
+/* Boot avatar hold (muse_avatar_boot.h): the first presented avatar frame is
+ * the selected source's own content, never the other source's fallback. */
+static int64_t s_avatar_boot_us;
+static bool s_avatar_boot_held;
+#endif
 
 static bool avatar_enabled(void)
 {
@@ -6572,6 +6579,46 @@ static void frame_tick_body(void)
     }
     s_avatar_paused = false;
     s_avatar_up = true;
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_SYNC
+    /* Boot avatar hold: with the personal source selected, keep the canvas
+     * hidden until its own still / clip is published (or the grace ends and
+     * the fallback is the settled picture). No mid-boot flash of the other
+     * source's avatar before the first real frame. */
+    if (s_canvas) {
+        bool personal_src = muse_avatar_source() == MUSE_AVATAR_PERSONAL;
+        bool have = false;
+        if (personal_src) {
+            const muse_avatar_image_t *img = muse_avatar_acquire();
+            if (img) {
+                have = true;
+                muse_avatar_release(img);
+            }
+#if CONFIG_MUSE_AVATAR_ANIMATIONS
+            if (!have && muse_avatar_personal_allowed()) {
+                img = muse_avatar_motion_acquire();
+                if (img) {
+                    have = true;
+                    muse_avatar_release(img);
+                }
+            }
+#endif
+        }
+        if (muse_avatar_boot_hold(personal_src, have,
+                                  (esp_timer_get_time() - s_avatar_boot_us) / 1000)) {
+            s_avatar_boot_held = true;
+            if (!lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_HIDDEN);
+            }
+            s_avatar_up = false;
+            update_status(mode, now);
+            return;
+        }
+        if (s_avatar_boot_held) {   /* lift: the face owns the canvas's visibility again */
+            s_avatar_boot_held = false;
+            face_bg_visibility();
+        }
+    }
+#endif
     muse_pose_t pose = {
         /* A pending reply keeps its green progress ring, but isn't speech. */
         .mode = mode == MUSE_MODE_SPEAKING && muse_voice_reply_waiting() ? MUSE_MODE_IDLE : mode,
@@ -6894,6 +6941,9 @@ esp_err_t muse_ui_start(void)
     muse_input_set_arm_touch_read(arm_touch_read);
     s_w = muse_board->width;
     s_h = muse_board->height;
+#if CONFIG_MUSE_SETTINGS_PRODUCT && CONFIG_MUSE_AVATAR_SYNC
+    s_avatar_boot_us = esp_timer_get_time();   /* the boot avatar hold's grace starts here */
+#endif
     /* The full layout assumes room for the 466 px board's header and bottom
      * captions. Short landscape panels (BOX-3, and 480x320, where the full
      * layout's status line would sit above the screen) need the compact

@@ -969,6 +969,11 @@ static void worker_task(void *arg) {
         unsigned jobs = atomic_exchange(&s_jobs, 0);
         unsigned generation = atomic_load(&s_generation);
         muse_avatar_source_t source = muse_avatar_source();
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        /* The product Account-avatar setting owns the source (muse_avatar_start).
+         * The upstream store's older value must not revert it mid-boot: a failed
+         * persist here used to flip the source back and flash the other avatar. */
+#else
         if (source != muse_settings_avatar_source() && muse_settings_set_avatar_source(source) != ESP_OK) {
             unsigned expected = source;
             if (atomic_compare_exchange_strong(&s_source, &expected, muse_settings_avatar_source())) {
@@ -979,6 +984,7 @@ static void worker_task(void *arg) {
             }
             continue;
         }
+#endif
         if ((jobs & JOB_BINDING) || !s_have_binding) {
             uint8_t current[32];
             bool have = binding(current);
