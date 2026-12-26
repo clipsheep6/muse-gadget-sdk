@@ -104,6 +104,8 @@ typedef struct {
      * (muse_settings_ui.c, scale_geometry()). 0: not measured, the pixel layout. */
     double panel_w_mm;
     bool touch_talk;        /* on-screen mic supplies talk edges, alone or beside a talk button */
+    bool talk_wake_only;    /* the talk key only wakes a sleeping screen: the waking press (and its
+                             * held repeats) is swallowed, never posted as a talk press */
     bool keyboard;          /* dedicated menu navigation keys */
     bool pairing_on_screen; /* a talk press never confirms pairing: the on-screen Confirm (or a confirm key) does */
     bool app_touch_exit; /* show a firmware-owned Close control in the app view */

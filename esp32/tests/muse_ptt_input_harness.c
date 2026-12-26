@@ -963,6 +963,39 @@ int main(int argc,char **argv) {
         queue.n=0; shutdown=cancels=powered_off=note_stops=0; power_off();
         assert(powered_off==1 && note_stops_at_shutdown==1 && !queue.n);
 #endif
+    } else if(scenario==67) {
+        /* talk_wake_only (216, AIDOL): the waking press only lights the screen. Nothing is posted,
+         * repeat edges of the held key (a poll may re-latch it after the display resumes) never start
+         * a turn, and the release ends the swallow; the next fresh press talks as usual. */
+        static const muse_board_t wake_only_board={.touch=true,.talk_button="key",.power_off=board_off,
+            .mic_init=board_mic,.talk_wake_only=true};
+        muse_board=&wake_only_board;
+        asleep=true; talk_button(MUSE_BTN_TALK_PRESS);
+        assert(!asleep && !queue.n && !s_talk_down && !atomic_load(&s_call_pending));
+        for(int i=0;i<10;i++) talk_button(MUSE_BTN_TALK_PRESS);   /* held-key repeats after wake */
+        assert(!queue.n && !s_talk_down);
+        talk_button(MUSE_BTN_TALK_RELEASE); assert(!queue.n && !s_talk_down);
+        talk_button(MUSE_BTN_TALK_PRESS);
+        assert(queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN && !queue.items[0].wake);
+        talk_button(MUSE_BTN_TALK_RELEASE);
+        assert(queue.n==2 && queue.items[1].type==MUSE_PTT_UP);
+        /* A quick tap latched in one poll wakes and is fully consumed. */
+        queue.n=0; asleep=true; talk_button(MUSE_BTN_TALK_PRESS|MUSE_BTN_TALK_RELEASE);
+        assert(!asleep && !queue.n && !s_talk_down);
+        talk_button(MUSE_BTN_TALK_PRESS);
+        assert(queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN);
+        talk_button(MUSE_BTN_TALK_RELEASE); queue.n=0;
+        /* The quick tap's wake swallow must not leak into a later menu Select's
+         * own swallow: a held Select then a fresh press still re-selects. */
+        asleep=true; talk_button(MUSE_BTN_TALK_PRESS|MUSE_BTN_TALK_RELEASE);   /* wake again, quick tap */
+        assert(!asleep && !queue.n);
+        menu=true; talk_button(MUSE_BTN_TALK_PRESS);                          /* Select, held */
+        assert(!queue.n && selected==MUSE_MENU_SELECT);
+        selected=-1; talk_button(MUSE_BTN_TALK_PRESS);                        /* a fresh press re-selects */
+        assert(!queue.n && selected==MUSE_MENU_SELECT);
+        menu=false; talk_button(MUSE_BTN_TALK_RELEASE);
+        talk_button(MUSE_BTN_TALK_PRESS);
+        assert(queue.n==1 && queue.items[0].type==MUSE_PTT_DOWN);
     } else {
         fprintf(stderr, "unknown input scenario %d\n", scenario);
         return 2;

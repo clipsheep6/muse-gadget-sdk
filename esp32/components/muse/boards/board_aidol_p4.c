@@ -703,6 +703,7 @@ static const muse_board_t s_board = {
     .round = true,
     .touch = true,
     .touch_talk = true,         /* the screen's microphone, beside BOOT */
+    .talk_wake_only = true,     /* waking mode key only lights the screen: no vibration/listening from the wake press */
     .diagonal_in = 1.8f,
     .talk_button = "BOOT",
     .talk_hint = { LV_ALIGN_BOTTOM_RIGHT, -16, -8 },

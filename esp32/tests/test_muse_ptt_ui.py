@@ -99,6 +99,7 @@ class StopWatchPTT(unittest.TestCase):
                 '#define CONFIG_MUSE_RESEND_NOTES_MAX 3\n'
                 '#define CONFIG_MUSE_RESEND_NOTES_KB 1024\n'
                 '#define CONFIG_MUSE_DEFAULT_VOLUME 20\n'
+                '#define CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ 240\n'   # update_power's DFS floor reads it
                 f'#define CONFIG_MUSE_BRIGHTNESS_FLOOR {int(board == 1 and realtime == 1 and not ble)}\n'
                 f'#define CONFIG_MUSE_GADGET_BLE_AUDIO {int(bool(ble))}\n'
                 f'#define CONFIG_MUSE_GADGET_BLE_LIVE_CALL {int(ble == 2)}\n'
@@ -1011,6 +1012,11 @@ int main(void)
     def test_talk_quick_tap_wake_menu_pairing_and_lock(self):
         # Locked by the passcode, a talk press opens the keypad and is dropped.
         self.run_case('input', 7)
+
+    def test_a_wake_only_talk_press_wakes_without_talking(self):
+        # talk_wake_only boards (216, AIDOL): the waking press is swallowed, held-key repeats
+        # after the display resumes never start a turn, and the next fresh press talks.
+        self.run_case('input', 67)
 
     def test_a_talk_press_applies_the_lock_after_5_min_dark(self):
         # "After 5 min" lapsed with the screen dark, before the UI's tick: the press itself locks and opens the keypad.

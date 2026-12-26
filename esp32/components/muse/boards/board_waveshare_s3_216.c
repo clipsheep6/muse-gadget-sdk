@@ -658,6 +658,7 @@ static const muse_board_t s_board = {
     /* The face draws a mic icon at talk_hint; make it a real hold-to-talk target
      * beside KEY3 instead of a dead affordance (UX review N1, as on AIDOL). */
     .touch_talk = true,
+    .talk_wake_only = true,   /* waking KEY3 only lights the screen: no vibration/listening from the wake press */
     /* The buttons are on the top edge: BOOT, PWR, KEY3 from the left, seen from
      * the front. Icons sit between the edge and the ring, under KEY3 and BOOT. */
     .talk_hint = { LV_ALIGN_TOP_MID, 113, 6 },

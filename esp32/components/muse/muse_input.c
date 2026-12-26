@@ -1160,7 +1160,9 @@ static unsigned pad_and_screen_talk(unsigned pad, unsigned screen)
 
 /* Talk button: push-to-talk, or Select while the menu is open. Asleep, the
  * press wakes and is posted as a waking one: muse_voice records only if it's
- * still held once awake. A display-only board (no audio_init or mic_init)
+ * still held once awake. On a talk_wake_only board the waking press only wakes:
+ * it is swallowed, and the held key's repeat edges never start a turn. A
+ * display-only board (no audio_init or mic_init)
  * runs no voice task to take presses off the queue, so there the press only
  * wakes, selects or handles a pairing prompt. One press confirms a pairing
  * prompt, a first setup's or a re-setup's, whatever the press (the key's own, a
@@ -1171,17 +1173,19 @@ static void talk_input(unsigned ev)
     bool talk_down = s_talk_down;
     bool voice = muse_board->audio_init || muse_board->mic_init;
     static bool swallow;
+    static bool wake_swallow;   /* a swallowed wake press: held-key repeats wait for the release */
     /* A quick tap can latch press and release in the same poll, and a release
      * can land just before the next press; keep them ordered. A press while talk
      * is held (another source's: the screen's microphone beside a key, a board's
      * second talk key) hands talk to it: the held press is let go first, so the
      * new one counts from its own evidence and a hold never hides it. */
-    bool released = (ev & MUSE_BTN_TALK_RELEASE) || ((talk_down || swallow) && (ev & MUSE_BTN_TALK_PRESS));
+    bool released = (ev & MUSE_BTN_TALK_RELEASE) ||
+                    ((talk_down || (swallow && !wake_swallow)) && (ev & MUSE_BTN_TALK_PRESS));
     if ((talk_down || swallow) && released) {
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
-        talk_down = swallow = false;
+        talk_down = swallow = wake_swallow = false;
         released = false;
     }
     if (!talk_down && !swallow && (ev & MUSE_BTN_TALK_PRESS)) {
@@ -1206,11 +1210,12 @@ static void talk_input(unsigned ev)
             swallow = true;
         } else if (muse_state_asleep()) {
             set_asleep(false, muse_board->talk_button);
-            if (voice) {
+            if (voice && !muse_board->talk_wake_only) {
                 post(MUSE_PTT_DOWN, true);
                 talk_down = true;
             } else {
                 swallow = true;
+                wake_swallow = true;   /* the waking press is discarded, hold repeats included */
             }
         } else if (muse_menu_is_open()) {
             muse_state_poke();
@@ -1228,7 +1233,7 @@ static void talk_input(unsigned ev)
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
-        talk_down = swallow = false;
+        talk_down = swallow = wake_swallow = false;
     }
     s_talk_down = talk_down;
 }
