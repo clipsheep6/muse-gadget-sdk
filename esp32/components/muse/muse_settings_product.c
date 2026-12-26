@@ -95,7 +95,11 @@ static bool s_updating;             /* widget sync: no event echo */
 
 /* RAM mirrors of the stored prefs the voice/UI hot paths read every chunk or
  * frame (the gates below): NVS is read once at init and on each toggle, never
- * per read. The settings rows still read NVS through the getters. */
+ * per read. The settings rows still read NVS through the getters.
+ * Single source of truth per concept: the NVS key ("mic_off") is the store,
+ * s_mic_off its RAM mirror; only on_mic_off_sw and init write either, and the
+ * desktop status row reads the mirror (muse_settings_product_mic_off_live).
+ * Speaker mute lives in muse_settings (speaker_on + volume, muse_vol_muted). */
 static atomic_bool s_mic_off;
 static atomic_bool s_avatar_en;
 
@@ -801,6 +805,8 @@ static void build_voice_choices(void)
 /* ---- Sound & voice group (the old Sound + Voice groups, merged) ---- */
 
 static lv_obj_t *s_vol_val;
+static lv_obj_t *s_vol_sl;    /* the open page's slider, synced from the one store (tick) */
+static lv_obj_t *s_mic_sw;    /* the open Privacy page's mic-off switch, ditto */
 #if CONFIG_MUSE_FEEDBACK
 static lv_obj_t *s_earcon_val;
 #endif
@@ -875,7 +881,7 @@ static void build_soundvoice(void)
         return;
     }
 #endif
-    slider_row("Reply volume", 0, MUSE_VOL_MAX_PCT, muse_settings_volume(), on_vol_change, on_vol_release, &s_vol_val);
+    s_vol_sl = slider_row("Reply volume", 0, MUSE_VOL_MAX_PCT, muse_settings_volume(), on_vol_change, on_vol_release, &s_vol_val);
 #if CONFIG_MUSE_TTS_POLICY
     muse_tts_mode_t mode = muse_tts_policy_mode();
     row_new("Voice mode", mode_value(mode), on_open_choice, (void *)(intptr_t)CH_MODE);
@@ -1464,7 +1470,7 @@ static void on_mic_off_sw(lv_event_t *e)
     if (s_updating) return;
     bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
     muse_settings_set_product_u8("mic_off", on);
-    atomic_store(&s_mic_off, on);   /* the capture gate reads this at once */
+    atomic_store(&s_mic_off, on);   /* the one store + mirror: capture gate and desktop row see it at once */
 }
 
 #if CONFIG_MUSE_OFFLINE_QUEUE
@@ -1504,7 +1510,7 @@ static void build_privacy(void)
         return;
     }
 #endif
-    switch_row("Microphone off", muse_settings_product_mic_off(), true, on_mic_off_sw);
+    s_mic_sw = switch_row("Microphone off", muse_settings_product_mic_off(), true, on_mic_off_sw);
 #if CONFIG_MUSE_OFFLINE_QUEUE
     char buf[24];
     snprintf(buf, sizeof buf, T("%d days"), muse_settings_product_retention_days());
@@ -1706,6 +1712,8 @@ static void nav(page_t page, choice_t choice)
         s_dangers[i]->lbl = NULL;
     }
     s_danger_n = 0;   /* the rebuilt page registers its own danger rows */
+    s_mic_sw = NULL;   /* the list is cleaned below: the old page's widgets go */
+    s_vol_sl = NULL;
 #if CONFIG_MUSE_OFFLINE_QUEUE
     for (size_t i = 0; i < PENDING_CAP; i++) {
         s_pending[i].armed_us = 0;
@@ -1776,6 +1784,25 @@ static void tick(lv_timer_t *t)
         return;
     }
     clock_update();
+    /* Widget sync from the one store, both directions: the desktop row, the
+     * phone and the console write it too, so an open page follows them (no
+     * event echo under s_updating). A finger on the slider owns it meanwhile. */
+    if (s_page == PG_PRIVACY && s_choice == CH_NONE && s_mic_sw) {
+        bool off = muse_settings_product_mic_off_live();
+        if (off != lv_obj_has_state(s_mic_sw, LV_STATE_CHECKED)) {
+            s_updating = true;
+            lv_obj_set_state(s_mic_sw, LV_STATE_CHECKED, off);
+            s_updating = false;
+        }
+    }
+    if (s_page == PG_SOUNDVOICE && s_choice == CH_NONE && s_vol_sl && s_vol_val &&
+        !lv_obj_has_state(s_vol_sl, LV_STATE_PRESSED) &&
+        lv_slider_get_value(s_vol_sl) != muse_settings_volume()) {
+        s_updating = true;
+        lv_slider_set_value(s_vol_sl, muse_settings_volume(), LV_ANIM_OFF);
+        lv_label_set_text_fmt(s_vol_val, "%d%%", muse_settings_volume());
+        s_updating = false;
+    }
     int64_t now = esp_timer_get_time();
     for (size_t i = 0; i < s_danger_n; i++) {
         danger_t *d = s_dangers[i];
@@ -2125,6 +2152,11 @@ void muse_settings_product_factory_reset(void)
 bool muse_settings_product_mic_off(void)
 {
     return muse_settings_product_u8("mic_off", 0) != 0;
+}
+
+bool muse_settings_product_mic_off_live(void)
+{
+    return atomic_load(&s_mic_off);   /* the mirror: any task, no NVS read */
 }
 
 int muse_settings_product_retention_days(void)

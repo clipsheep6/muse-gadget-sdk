@@ -88,6 +88,9 @@ void muse_settings_product_factory_reset(void);
 /* Stored preferences for their consumers (valid after init; defaults when
  * nothing is stored). */
 bool muse_settings_product_mic_off(void);          /* capture gate: the voice loop reads it */
+/* The same mic-off store as a RAM read (any task, no NVS): the desktop status
+ * row and other per-frame readers use this; Settings writes the one store. */
+bool muse_settings_product_mic_off_live(void);
 int muse_settings_product_retention_days(void);    /* 7-day design target (待标定) */
 int muse_settings_product_default_depth(void);     /* 0=interactive, 2=eyes-free */
 bool muse_settings_product_avatar_en(void);
@@ -106,6 +109,7 @@ static inline void muse_settings_product_show(void) {}
 static inline void muse_settings_product_close(void) {}
 static inline bool muse_settings_product_shown(void) { return false; }
 static inline bool muse_settings_product_mic_off(void) { return false; }
+static inline bool muse_settings_product_mic_off_live(void) { return false; }
 static inline int muse_settings_product_retention_days(void) { return 7; }
 static inline int muse_settings_product_default_depth(void) { return 0; }
 static inline bool muse_settings_product_avatar_en(void) { return true; }

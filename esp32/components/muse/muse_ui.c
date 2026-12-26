@@ -383,6 +383,9 @@ static lv_obj_t *s_wifi_slash;   /* the offline diagonal over the Wi-Fi glyph */
 #endif
 static lv_obj_t *s_ble_icon;
 static lv_obj_t *s_mute_icon;   /* the compact faces' top row says a muted speaker too */
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+static lv_obj_t *s_mic_off_icon;   /* the desktop row's slashed mic: privacy mic-off (one store, live read) */
+#endif
 static lv_obj_t *s_cover;
 #if CONFIG_MUSE_REPLY_NOTIFY
 static lv_obj_t *s_flash;   /* white veil that blinks when a reply arrives */
@@ -3576,6 +3579,32 @@ static void build_screen(void)
     if (muse_board->touch && !muse_board->rim_controls && muse_board->audio_init && !s_home) {
         build_speaker(status);   /* the compact speaker control, first in the status row on every panel */
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    /* Privacy mic-off beside the speaker control: a slashed mic while capture
+     * is off (the one store, muse_settings_product_mic_off_live; Settings'
+     * privacy switch writes it). Hidden otherwise: no empty flex slot. */
+    if ((muse_board->audio_init || muse_board->mic_init) && !s_home) {
+        int sz = s_small ? 10 : 14;
+        lv_obj_t *box = lv_obj_create(status);
+        lv_obj_remove_style_all(box);
+        lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(box, sz, sz);
+        s_mic_off_icon = box;
+        lv_obj_t *mic = make_mic(box, sz);
+        lv_obj_center(mic);
+        color_mic(mic, COLOR_DANGER);
+        static lv_point_precise_t mic_slash_pts[2];
+        mic_slash_pts[0] = (lv_point_precise_t){ 0, sz - 1 };
+        mic_slash_pts[1] = (lv_point_precise_t){ sz - 1, 0 };
+        lv_obj_t *slash = lv_line_create(box);
+        lv_line_set_points(slash, mic_slash_pts, 2);
+        lv_obj_set_style_line_width(slash, 2, 0);
+        lv_obj_set_style_line_rounded(slash, true, 0);
+        lv_obj_set_style_line_color(slash, lv_color_hex(COLOR_DANGER), 0);
+        lv_obj_set_pos(slash, 0, 0);
+        lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+    }
+#endif
 #if CONFIG_MUSE_STATUS_BAR
     if (s_mute_icon) {
         lv_obj_add_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN);   /* only muted / playing earns the slot */
@@ -5089,6 +5118,8 @@ static void update_chrome(float now)
         lv_label_set_text(s_wifi_icon, wifi);
     }
     if (s_mute_icon) {   /* Muse's sound playing; the mute itself is the speaker control's glyph where there is one */
+        /* Speaker mute's one store: muse_settings' speaker_on + volume, the
+         * one predicate muse_vol_muted (Settings, the phone, serial write it). */
         bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
         const char *mute = muted ? (s_speaker ? "" : LV_SYMBOL_MUTE)
                                  : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
@@ -5098,6 +5129,15 @@ static void update_chrome(float now)
             ESP_LOGI(TAG, "top row: %s icon %s", muted || !mute[0] ? "muted" : "sound", mute[0] ? "on" : "off");
         }
     }
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+    if (s_mic_off_icon) {   /* privacy mic-off, the same store Settings' switch writes (live mirror) */
+        bool off = muse_settings_product_mic_off_live();
+        if (off == lv_obj_has_flag(s_mic_off_icon, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_set_flag(s_mic_off_icon, LV_OBJ_FLAG_HIDDEN, !off);
+            ESP_LOGI(TAG, "top row: mic-off icon %s", off ? "on" : "off");
+        }
+    }
+#endif
     s_idle_name = idle_name(w.state);
     muse_chat_status_t h;
     muse_chat_status(&h);
@@ -5680,7 +5720,7 @@ static void update_status(muse_mode_t mode, float now)
     if (mode == MUSE_MODE_SPEAKING) {
         name = muse_settings_speaker_on() && muse_settings_volume() ? (zh ? "正在朗读" : "Speaking") : (zh ? "回复" : "Reply");
     }
-    if (mode == MUSE_MODE_IDLE && presence <= MUSE_PRESENCE_IDLE && muse_settings_product_mic_off()) {
+    if (mode == MUSE_MODE_IDLE && presence <= MUSE_PRESENCE_IDLE && muse_settings_product_mic_off_live()) {
         name = zh ? "麦克风已关闭" : "Mic off";
     }
     if (presence == MUSE_PRESENCE_APPROVAL) name = zh ? "请确认" : "Review request";
