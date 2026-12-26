@@ -18,6 +18,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define IDENTITY_SDK_TOKEN_LEN 48
 
@@ -34,6 +35,16 @@
 // keeps it through reboots, updates and token refreshes. A device not set up
 // uses the setup id.
 void identity_init(void);
+// Whether identity_init() can name the device without waiting for the Wi-Fi
+// coprocessor: a cached STA MAC in NVS (hosted builds), or the chip's own
+// efuse MAC. False only on a hosted build's first boot (or an unreadable
+// cache): app_run() brings Wi-Fi up before identity_init() then.
+bool identity_mac_cached(void);
+// The coprocessor's STA MAC, once Wi-Fi is up (wifi_mgr_on_mac()): verifies the
+// cached one. A different MAC updates the cache and re-derives the name, setup
+// id, mac and device id; a set-up device keeps its stored node id, so its
+// pairing stays. Zeros are ignored. No-op on builds with no coprocessor.
+void identity_refresh_mac(const uint8_t mac[6]);
 const char *identity_node_id(void);
 const char *identity_setup_node_id(void);
 // Reads the stored setup again (identity_init() does it at boot): call once a

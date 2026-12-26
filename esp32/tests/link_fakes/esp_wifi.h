@@ -29,3 +29,6 @@ typedef struct {
 } wifi_ap_record_t;
 
 esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap_info);
+
+typedef enum { WIFI_IF_STA = 0, WIFI_IF_AP = 1 } wifi_interface_t;
+esp_err_t esp_wifi_get_mac(wifi_interface_t ifx, uint8_t mac[6]);

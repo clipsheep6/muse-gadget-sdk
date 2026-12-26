@@ -77,15 +77,25 @@ static bool name_tail_is_bt_address(void) {
 #endif
 }
 
-static char s_setup_node_id[32];
+// The MAC-derived strings, in two buffers so a reader of the one in use never
+// sees it rewritten (they change only when the coprocessor's MAC differs from
+// the cached one, identity_refresh_mac()). Every derivation is followed by
+// identity_refresh_node_id(), so the setup id s_node_id may point at is never
+// the buffer being written.
+struct mac_strings {
+    char setup_node_id[32];
+    char ble_name[32];
+    char mac[18];
+    char device_id[48];
+};
+static struct mac_strings s_mac_strings[2];
+static int s_mac_slot;
+static _Atomic(const struct mac_strings *) s_strings = &s_mac_strings[0];
 // The stored id, in two buffers so a reader of the one in use never sees it
 // rewritten (it changes only when a setup commits).
 static char s_stored_node_id[2][32];
 static int s_stored_slot;
 static _Atomic(const char *) s_node_id = "";
-static char s_ble_name[32];
-static char s_mac[18];
-static char s_device_id[48];
 // Set over serial (sdk_token_console.h), which the web flasher does after
 // installing a build that has no token of its own.
 static char s_sdk_token[IDENTITY_SDK_TOKEN_LEN + 1];
@@ -94,16 +104,66 @@ static char s_sdk_token[IDENTITY_SDK_TOKEN_LEN + 1];
 // Cleared with the pairing credentials (config_clear_pairing).
 #define PAIRED_SDK_TOKEN_KEY "pair_sdk_hint"
 #define NO_SDK_TOKEN_HINT "none"
+// The coprocessor's STA MAC, cached so a boot names the device without waiting
+// for the coprocessor to start (~1.5 s). Written once a live read succeeded;
+// identity_refresh_mac() keeps it current. Not a pairing credential: it stays
+// through an unpair (the MAC is the hardware's, not the owner's).
+#define STA_MAC_KEY "sta_mac"
+
+#if CONFIG_ESP_HOSTED_ENABLED
+static bool cached_sta_mac(uint8_t mac[6]) {
+    char cached[18];
+    if (!config_get_str(STA_MAC_KEY, cached, sizeof(cached))) return false;
+    unsigned v[6];
+    char extra;
+    // Exactly xx:xx:xx:xx:xx:xx (the %c takes any trailing byte).
+    if (sscanf(cached, "%2x:%2x:%2x:%2x:%2x:%2x%c",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &extra) != 6) return false;
+    bool any = false;
+    for (int i = 0; i < 6; i++) {
+        mac[i] = (uint8_t)v[i];
+        any |= mac[i] != 0;
+    }
+    return any;   // the zeros fallback was never a MAC to keep
+}
+#endif
+
+static void derive_mac_strings(const uint8_t mac[6]) {
+    struct mac_strings *next = &s_mac_strings[s_mac_slot ^ 1];
+    snprintf(next->setup_node_id, sizeof(next->setup_node_id), "%s-%02x%02x%02x",
+             MUSE_NODE_ID_PREFIX, mac[3], mac[4], mac[5]);
+    uint8_t tail[6];
+    memcpy(tail, mac, sizeof(tail));
+    if (name_tail_is_bt_address() && esp_read_mac(tail, ESP_MAC_BT) != ESP_OK) {
+        ESP_LOGW(TAG, "no Bluetooth address; the name ends in the Wi-Fi MAC's bytes");
+        memcpy(tail, mac, sizeof(tail));
+    }
+    snprintf(next->ble_name, sizeof(next->ble_name), BLE_NAME_PREFIX "%s%s-%02X%02X%02X",
+             PRODUCT_CODE[0] ? "-" : "", PRODUCT_CODE, tail[3], tail[4], tail[5]);
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    memcpy(next->mac, mac_str, sizeof(mac_str));
+    snprintf(next->device_id, sizeof(next->device_id), "hatch-link:%s", mac_str);
+    s_mac_slot ^= 1;
+    atomic_store(&s_strings, next);
+}
 
 void identity_init(void) {
     uint8_t mac[6] = {0};
 #if CONFIG_ESP_HOSTED_ENABLED
-    /* The STA MAC is the Wi-Fi coprocessor's: app_run() brings Wi-Fi up first.
-     * It names the device to Muse, so retry a failed call before using zeros. */
-    esp_err_t err = esp_wifi_get_mac(WIFI_IF_STA, mac);
-    for (int i = 0; i < 4 && err != ESP_OK; i++) {
-        vTaskDelay(pdMS_TO_TICKS(250));
+    /* The STA MAC is the Wi-Fi coprocessor's. The cached one names the device
+     * at once (no coprocessor wait); without a cache, app_run() brings Wi-Fi
+     * up first and a failed read is retried before using zeros.
+     * identity_refresh_mac() verifies the cache once the coprocessor is up. */
+    bool cached = cached_sta_mac(mac);
+    esp_err_t err = ESP_OK;
+    if (!cached) {
         err = esp_wifi_get_mac(WIFI_IF_STA, mac);
+        for (int i = 0; i < 4 && err != ESP_OK; i++) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+            err = esp_wifi_get_mac(WIFI_IF_STA, mac);
+        }
     }
 #else
     esp_err_t err = esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -111,21 +171,14 @@ void identity_init(void) {
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "STA MAC unavailable (%s); using zeros", esp_err_to_name(err));
     }
-    snprintf(s_setup_node_id, sizeof(s_setup_node_id), "%s-%02x%02x%02x",
-             MUSE_NODE_ID_PREFIX, mac[3], mac[4], mac[5]);
+    derive_mac_strings(mac);
     identity_refresh_node_id();
-    uint8_t tail[6];
-    memcpy(tail, mac, sizeof(tail));
-    if (name_tail_is_bt_address() && esp_read_mac(tail, ESP_MAC_BT) != ESP_OK) {
-        ESP_LOGW(TAG, "no Bluetooth address; the name ends in the Wi-Fi MAC's bytes");
-        memcpy(tail, mac, sizeof(tail));
+#if CONFIG_ESP_HOSTED_ENABLED
+    if (err == ESP_OK && !cached && !config_set_str(STA_MAC_KEY, identity_mac())) {
+        ESP_LOGW(TAG, "couldn't cache the STA MAC; the next boot waits for the coprocessor");
     }
-    snprintf(s_ble_name, sizeof(s_ble_name), BLE_NAME_PREFIX "%s%s-%02X%02X%02X",
-             PRODUCT_CODE[0] ? "-" : "", PRODUCT_CODE, tail[3], tail[4], tail[5]);
-    snprintf(s_mac, sizeof(s_mac), "%02x:%02x:%02x:%02x:%02x:%02x",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    snprintf(s_device_id, sizeof(s_device_id), "hatch-link:%s", s_mac);
-    ESP_LOGI(TAG, "node_id=%s ble_name=%s", identity_node_id(), s_ble_name);
+#endif
+    ESP_LOGI(TAG, "node_id=%s ble_name=%s", identity_node_id(), identity_ble_name());
 
     char stored[sizeof(s_sdk_token) + 1];
     if (config_get_str(SDK_TOKEN_KEY, stored, sizeof(stored))) {
@@ -173,7 +226,7 @@ bool identity_refresh_node_id(void) {
         // (boot unpairs such a setup, app.c).
         use = "";
     } else {
-        use = s_setup_node_id;   // not set up
+        use = atomic_load(&s_strings)->setup_node_id;   // not set up
     }
     atomic_store(&s_node_id, use);
     atomic_flag_clear(&s_refreshing);
@@ -190,11 +243,50 @@ const char *identity_paired_node_id(void) {
     }
     return node;
 }
-const char *identity_setup_node_id(void) { return s_setup_node_id; }
+const char *identity_setup_node_id(void) { return atomic_load(&s_strings)->setup_node_id; }
 bool identity_unstored_id_usable(void) { return strcmp(MUSE_NODE_ID_PREFIX, UNSTORED_NODE_ID_PREFIX) == 0; }
-const char *identity_ble_name(void) { return s_ble_name; }
-const char *identity_mac(void) { return s_mac; }
-const char *identity_device_id(void) { return s_device_id; }
+const char *identity_ble_name(void) { return atomic_load(&s_strings)->ble_name; }
+const char *identity_mac(void) { return atomic_load(&s_strings)->mac; }
+const char *identity_device_id(void) { return atomic_load(&s_strings)->device_id; }
+
+bool identity_mac_cached(void) {
+#if CONFIG_ESP_HOSTED_ENABLED
+    uint8_t mac[6];
+    return cached_sta_mac(mac);
+#else
+    return true;   // the MAC is the chip's own efuse: nothing to wait for
+#endif
+}
+
+// One at a time (wifi_mgr_init() runs on app_main or, lazily, a join's task).
+static atomic_flag s_mac_refreshing = ATOMIC_FLAG_INIT;
+
+void identity_refresh_mac(const uint8_t mac[6]) {
+#if CONFIG_ESP_HOSTED_ENABLED
+    bool any = false;
+    for (int i = 0; i < 6; i++) any |= mac[i] != 0;
+    if (!any) return;   // zeros are no MAC to verify against
+    char fresh[18];
+    snprintf(fresh, sizeof(fresh), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    while (atomic_flag_test_and_set(&s_mac_refreshing)) vTaskDelay(1);
+    const char *current = atomic_load(&s_strings)->mac;
+    if (strcmp(fresh, current) != 0) {
+        // A coprocessor replaced (or a first read that failed): the name and
+        // the setup id follow the real MAC; a set-up device keeps its stored
+        // node id (identity_refresh_node_id()), so its pairing stays.
+        ESP_LOGW(TAG, "STA MAC %s, not %s; renaming (the stored node id stays)", fresh, current);
+        if (!config_set_str(STA_MAC_KEY, fresh)) {
+            ESP_LOGW(TAG, "couldn't cache the STA MAC");
+        }
+        derive_mac_strings(mac);
+        identity_refresh_node_id();
+    }
+    atomic_flag_clear(&s_mac_refreshing);
+#else
+    (void)mac;
+#endif
+}
 const char *identity_sdk_token(void) {
     if (s_sdk_token[0]) return s_sdk_token;
     return CONFIG_GADGET_SDK_TOKEN[0] ? CONFIG_GADGET_SDK_TOKEN : NULL;

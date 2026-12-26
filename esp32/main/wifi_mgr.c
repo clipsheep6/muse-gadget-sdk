@@ -137,6 +137,7 @@ static char s_assoc_ssid[SSID_MAX + 1];
 static int s_link_cur = -1;        // the entry of the connection in use, or the last one
 static uint32_t s_link_seq;
 static void (*s_link_up_hook)(void);   // wifi_mgr_on_link_up()
+static void (*s_mac_hook)(const uint8_t mac[6]);   // wifi_mgr_on_mac()
 // The station config is read, changed and written back from the event loop
 // (drop_rssi_floor(), unpin_bssid()) and from the tasks that join and hold a
 // connection (wifi_mgr_connect(), wifi_mgr_require_wpa3()): one at a time, so
@@ -729,6 +730,8 @@ void wifi_mgr_init(void) {
     if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
         ESP_LOGI(TAG, "WIFI STA MAC: %02X:%02X:%02X:%02X:%02X:%02X",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        void (*hook)(const uint8_t mac[6]) = s_mac_hook;
+        if (hook) hook(mac);
     } else {
         ESP_LOGW(TAG, "esp_wifi_get_mac failed");
     }
@@ -1064,6 +1067,10 @@ int64_t wifi_mgr_link_answered_us(const char *ssid) {
 
 void wifi_mgr_on_link_up(void (*hook)(void)) {
     s_link_up_hook = hook;
+}
+
+void wifi_mgr_on_mac(void (*hook)(const uint8_t mac[6])) {
+    s_mac_hook = hook;
 }
 
 bool wifi_mgr_connected_wpa3_only(void) {

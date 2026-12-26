@@ -7444,9 +7444,16 @@ void app_run(void) {
 #endif
 
 #if CONFIG_ESP_HOSTED_ENABLED
-    wifi_mgr_init();   /* identity_init() reads the STA MAC from the coprocessor */
+    /* identity_init() names the device from the STA MAC. A cached one (NVS)
+     * needs no coprocessor: its ~1.5 s boot moves below, after the UI is
+     * released (muse_glue_storage_ready()). First boot has no cache and keeps
+     * the wait here. */
+    if (!identity_mac_cached()) wifi_mgr_init();
 #endif
     identity_init();
+#if CONFIG_ESP_HOSTED_ENABLED
+    wifi_mgr_on_mac(identity_refresh_mac);   /* verify the cached MAC once the coprocessor is up */
+#endif
     muse_boot_mark("identity");
     // Before any join: the trial's clock, and what counts its network's joins
     // and answers as they come (wifi_trial_tick()).
@@ -7509,6 +7516,13 @@ void app_run(void) {
     muse_boot_mark("led");
 
     heap_snapshot("after config+id");
+#if CONFIG_ESP_HOSTED_ENABLED
+    // After muse_glue_storage_ready(), so a cached-MAC boot draws its first
+    // frame while the coprocessor starts; before the BLE-only gadget and SAFE
+    // (both never return, and their Bluetooth lives on the coprocessor too).
+    wifi_mgr_init();
+    heap_snapshot("after wifi_mgr_init");
+#endif
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
     run_ble_standalone();
 #endif

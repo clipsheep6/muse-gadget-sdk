@@ -103,6 +103,9 @@ int64_t wifi_mgr_link_answered_us(const char *ssid);
 // Called (from the event loop) each time a connection gets its address, once
 // it's counted: a short call, no flash.
 void wifi_mgr_on_link_up(void (*hook)(void));
+// Called once wifi_mgr_init() read the STA MAC (before any join):
+// identity_refresh_mac() verifies its cached MAC through this.
+void wifi_mgr_on_mac(void (*hook)(const uint8_t mac[6]));
 // Whether the access point the connection in use joined speaks WPA3 alone.
 bool wifi_mgr_connected_wpa3_only(void);
 // Holds the connection in use to WPA3 with protected management frames, for
