@@ -170,7 +170,6 @@ static const char *TAG = "muse_ui";
 #define ART_BLANK_ROWS 3        /* Muse's art never reaches the grid's bottom rows */
 #define MINI_CELL_PX 2          /* Muse's grid cells over a reply that's read */
 #define ANSWER_MS 300           /* Muse making room for a reply, and back */
-#define SPEAKER_TOUCH_PX 12     /* past the compact status-row icon, a fingertip still presses it */
 #define VOLUME_HINT_HOLD_MS 450
 #define VOLUME_HINT_FADE_MS 250
 
@@ -868,8 +867,6 @@ static lv_obj_t *s_reply_lbl;   /* full layout: the reply's page while answering
 static lv_obj_t *s_review_position;
 #endif
 static lv_obj_t *s_meter[METER_SEGS];
-static lv_obj_t *s_speaker;
-static lv_obj_t *s_speaker_icon;
 static lv_obj_t *s_aux_icon;
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_talk_hint_lbl, *s_end_hint_lbl;
@@ -990,7 +987,6 @@ static bool s_dark;
 static int s_brightness = -1;       /* last applied */
 static int s_preview_brightness = -1;
 static int s_shown_page = -1;
-static int s_shown_speaker = -1;
 static muse_mode_t s_last_mode = MUSE_MODE_COUNT;
 static muse_mode_t s_last_epaper_pose = MUSE_MODE_COUNT;
 
@@ -1116,8 +1112,8 @@ static const muse_avatar_image_t potato_still = {
 
 static uint32_t s_avatar_revision;
 static bool s_avatar_visible;
-static bool s_avatar_paused;   /* another tile owns the screen: decode skipped */
 #endif
+static bool s_avatar_paused;   /* another tile owns the screen: decode skipped (frame_tick_body, any avatar) */
 static uint16_t *s_cells;       /* each cell's colour as last invalidated */
 static uint16_t *s_cell_row;    /* one screen row of Muse */
 static bool s_cells_valid;
@@ -2298,49 +2294,6 @@ static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
     return l;
 }
 
-static void show_speaker(bool on)
-{
-    /* Off is the one that stands out: the muted glyph in the danger color. */
-    muse_theme_set_style_text_color(s_speaker_icon, lv_color_hex(on ? COLOR_DIM : COLOR_DANGER), 0);
-    lv_label_set_text(s_speaker_icon, on ? LV_SYMBOL_VOLUME_MAX : LV_SYMBOL_MUTE);
-    s_shown_speaker = on;
-}
-
-/* Tap toggles the mute; a long press shows the volume (the same hint the
- * swipe and the Settings slider show). */
-static void on_speaker_event(lv_event_t *e)
-{
-    bool on = muse_settings_speaker_on();
-    switch (lv_event_get_code(e)) {
-    case LV_EVENT_SHORT_CLICKED:
-        muse_settings_set_speaker_on(!on);
-        show_speaker(!on);
-        if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {   /* don't cover a reply's captions */
-            muse_state_set_hint(!on ? "Speaker off" : "Speaker on");
-        }
-        break;
-    case LV_EVENT_LONG_PRESSED:
-        muse_ui_show_volume_hint(on ? muse_settings_volume() : 0);
-        break;
-    default:
-        break;
-    }
-}
-
-/* The status row's own speaker control (build_face): a compact icon beside
- * the connectivity glyphs, the same place on every panel — never over the
- * caption or the avatar. Replaces the old floating circle. */
-static void build_speaker(lv_obj_t *status)
-{
-    s_speaker = make_label(status, FACE_FINE, COLOR_DIM);
-    s_speaker_icon = s_speaker;
-    lv_obj_add_flag(s_speaker, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(s_speaker, SPEAKER_TOUCH_PX);   /* a fingertip is bigger than the glyph */
-    lv_obj_add_event_cb(s_speaker, on_speaker_event, LV_EVENT_SHORT_CLICKED, NULL);
-    lv_obj_add_event_cb(s_speaker, on_speaker_event, LV_EVENT_LONG_PRESSED, NULL);
-    show_speaker(muse_settings_speaker_on());
-}
-
 static void set_canvas_px(int px)
 {
     if ((int)s_muse_src.header.w == px) {
@@ -2955,8 +2908,8 @@ static void layout_read(int size)
  * The answer layouts, both with Muse centred. Heard: Muse a size smaller,
  * where it was if there's room, over three lines at the bottom. Read: Muse
  * small under the status line, and under it the biggest page of reply text
- * that fits inside the ring. The speaker control is a status-row icon
- * (build_speaker), so no reply layout works around it.
+ * that fits inside the ring. Mute is set only in Settings > Sound & voice;
+ * the status row shows it, so no reply layout works around a speaker control.
  */
 static void build_answer(lv_obj_t *face, int ring_in)
 {
@@ -3363,7 +3316,6 @@ static void on_volume_swipe(lv_event_t *e)
                 (s_volume_swipe.value > old_value && !speaker_on)) {
                 speaker_on = s_volume_swipe.value > 0;
                 muse_settings_set_speaker_on(speaker_on);
-                if (s_speaker) show_speaker(speaker_on);
             }
             show_volume_hint(s_volume_swipe.value);
         }
@@ -3576,11 +3528,8 @@ static void build_screen(void)
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->round ? 20 : 12);
 #endif
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, FACE_FINE, COLOR_DIM) : NULL;
-    if (muse_board->touch && !muse_board->rim_controls && muse_board->audio_init && !s_home) {
-        build_speaker(status);   /* the compact speaker control, first in the status row on every panel */
-    }
 #if CONFIG_MUSE_SETTINGS_PRODUCT
-    /* Privacy mic-off beside the speaker control: a slashed mic while capture
+    /* Privacy mic-off in the status row: a slashed mic while capture
      * is off (the one store, muse_settings_product_mic_off_live; Settings'
      * privacy switch writes it). Hidden otherwise: no empty flex slot. */
     if ((muse_board->audio_init || muse_board->mic_init) && !s_home) {
@@ -5117,12 +5066,12 @@ static void update_chrome(float now)
     if (strcmp(wifi, lv_label_get_text(s_wifi_icon)) != 0) {
         lv_label_set_text(s_wifi_icon, wifi);
     }
-    if (s_mute_icon) {   /* Muse's sound playing; the mute itself is the speaker control's glyph where there is one */
+    if (s_mute_icon) {   /* speaker_volume 0, or Muse's sound playing, for as long as it lasts (the home has its own row) */
         /* Speaker mute's one store: muse_settings' speaker_on + volume, the
-         * one predicate muse_vol_muted (Settings, the phone, serial write it). */
+         * one predicate muse_vol_muted (Settings, the phone, serial write it).
+         * The row only shows it; the mute is changed in Settings > Sound & voice. */
         bool muted = muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume());
-        const char *mute = muted ? (s_speaker ? "" : LV_SYMBOL_MUTE)
-                                 : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
+        const char *mute = muted ? LV_SYMBOL_MUTE : muse_voice_sound_playing() ? LV_SYMBOL_VOLUME_MAX : "";
         lv_obj_set_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN, !mute[0]);   /* no empty flex slot */
         if (strcmp(mute, lv_label_get_text(s_mute_icon)) != 0) {
             lv_label_set_text(s_mute_icon, mute);
@@ -5424,10 +5373,6 @@ static void update_chrome(float now)
     ask_hidden();
 #endif
 
-    bool speaker = muse_settings_speaker_on();   /* also set from settings, the phone and serial */
-    if (s_speaker && (int)speaker != s_shown_speaker) {
-        show_speaker(speaker);
-    }
     /* A musegadgets client that takes push-to-talk (and plays replies) counts too. */
     bool talks = paired;
 #if CONFIG_MUSE_GADGET_BLE_STANDALONE
@@ -5435,10 +5380,6 @@ static void update_chrome(float now)
 #elif CONFIG_MUSE_GADGET_BLE_AUDIO
     talks = talks || mg_ble_ptt_ready();
 #endif
-    bool spk = talks && muse_board->audio_init;
-    if (s_speaker && spk == lv_obj_has_flag(s_speaker, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_set_flag(s_speaker, LV_OBJ_FLAG_HIDDEN, !spk);
-    }
     /* Unpaired, a press only says "SET UP MUSE FIRST", so the mic goes too.
      * While a reply's layout is up it decides; that's only ever paired. A
      * microphone without a speaker (mic_init) still talks. */

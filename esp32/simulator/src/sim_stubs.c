@@ -120,6 +120,29 @@ void muse_settings_set_volume_by(int pct, muse_vol_by_t by)
     sim_stubs_count_volume(by);
 }
 void muse_settings_set_volume(int pct) { muse_settings_set_volume_by(pct, MUSE_VOL_BY_DEVICE); }
+/* Product keys (muse_settings.h): a small RAM map standing in for
+ * muse_settings.c's load_u8/save_u8 namespace. The first-run tour and the
+ * product rows read/write these; nothing persists in the simulator. */
+static struct { char key[24]; uint8_t val; bool used; } s_product_u8[16];
+uint8_t muse_settings_product_u8(const char *key, uint8_t def)
+{
+    for (int i = 0; i < 16; i++)
+        if (s_product_u8[i].used && !strcmp(s_product_u8[i].key, key)) return s_product_u8[i].val;
+    return def;
+}
+void muse_settings_set_product_u8(const char *key, uint8_t v)
+{
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (s_product_u8[i].used && !strcmp(s_product_u8[i].key, key)) { s_product_u8[i].val = v; return; }
+        if (!s_product_u8[i].used && slot < 0) slot = i;
+    }
+    if (slot >= 0) {
+        s_product_u8[slot].used = true;
+        snprintf(s_product_u8[slot].key, sizeof(s_product_u8[slot].key), "%s", key);
+        s_product_u8[slot].val = v;
+    }
+}
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 void muse_settings_set_mic_gain(int db) { s.mic_gain = db; sim_stubs_settings_writes++; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }

@@ -14,9 +14,10 @@
 # limitations under the License.
 
 """Mute and mic-off, one store each (muse_settings / product settings), and
-the desktop status row showing both: the speaker control's mute glyph and a
+the desktop status row showing both: the read-only mute glyph and a
 slashed mic for privacy mic-off, synced with Settings both directions (the
-row reads the live mirror; an open Settings page follows the store)."""
+row reads the live mirror; an open Settings page follows the store). Mute is
+set only in Settings > Sound & voice, never from a desktop control."""
 
 import os
 import re
@@ -96,9 +97,11 @@ class SingleStoreTest(unittest.TestCase):
 
 class DesktopRowTest(unittest.TestCase):
     def test_row_shows_both_icons(self) -> None:
-        # The speaker control (mute glyph) and a slashed mic, both in the
-        # status row; the mic slot is hidden unless mic-off.
-        self.assertIn("build_speaker(status);", UI)
+        # The mute glyph (s_mute_icon, read-only) and a slashed mic, both in
+        # the status row; no speaker control; the mic slot is hidden unless mic-off.
+        self.assertNotIn("build_speaker", UI)
+        self.assertIn("s_mute_icon = muse_board->audio_init && !s_home", UI)
+        self.assertIn("muted ? LV_SYMBOL_MUTE", UI)
         self.assertIn("s_mic_off_icon = box;", UI)
         seg = UI[UI.index("s_mic_off_icon = box;"):]
         seg = seg[:seg.index("#endif")]

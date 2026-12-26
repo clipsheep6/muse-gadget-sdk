@@ -17,10 +17,10 @@
 /* Drive real LVGL pointer dispatch through the complete production UI.
  *
  * The swipe volume is on the compact faces: argv[1] "compact" (a
- * 240 px round panel, no speaker button) or "long" (a 172x640 strip, whose
- * bottom row has the speaker button). The v1.0 home (every simulator board,
- * "home") keeps its own touch contract (holds and swipes): a vertical
- * drag there changes nothing. */
+ * 240 px round panel) or "long" (a 172x640 strip). Neither has a speaker
+ * control any more — mute is set in Settings > Sound & voice, and the status
+ * row only shows it. The v1.0 home (every simulator board, "home") keeps its
+ * own touch contract (holds and swipes): a vertical drag there changes nothing. */
 #undef NDEBUG
 #include <assert.h>
 #include "sim_board.h"
@@ -60,14 +60,6 @@ static void touch(int x, int y, bool pressed)
     lv_obj_update_layout(lv_layer_top());
 }
 
-/* The speaker button's icon, where the layout has one. */
-static void icon_is(const char *symbol)
-{
-    if (s_speaker) {
-        assert(!strcmp(lv_label_get_text(s_speaker_icon), symbol));
-    }
-}
-
 int main(int argc, char **argv)
 {
     const char *which = argc > 1 ? argv[1] : "compact";
@@ -102,7 +94,7 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(!s_home && s_small && s_volume_hint);
-    assert((strcmp(which, "long") == 0) == (s_speaker != NULL));   /* only the long strip has the speaker button */
+    assert(s_mute_icon);   /* the status row shows the mute; no speaker control on any face */
 
     touch(x, y, true);
     touch(x, y - 80, true);
@@ -125,7 +117,7 @@ int main(int argc, char **argv)
     lv_anim_refr_now();
     assert(lv_obj_get_style_opa(s_volume_hint, 0) > LV_OPA_TRANSP);
     assert(lv_obj_get_style_opa(s_volume_hint, 0) < LV_OPA_COVER);
-    assert(lv_obj_has_flag(s_tv, LV_OBJ_FLAG_SCROLLABLE));
+    assert(!lv_obj_has_flag(s_tv, LV_OBJ_FLAG_SCROLLABLE));   /* discrete gestures navigate, no follow-finger drag */
 
     touch(x, y, true);
     touch(x, y + 80, true);
@@ -144,11 +136,11 @@ int main(int argc, char **argv)
     touch(x + 2, y - 2, false);
     assert(saved_volume == 50 && preview_volume == 50 && saves == 2);
 
-    /* A horizontal swipe is still owned by the tileview. */
+    /* A horizontal swipe navigates by gesture (face_gesture_cb), never the
+     * volume: the tileview no longer follow-finger scrolls. */
     touch(x, y, true);
     touch(x - dx, y, true);
     assert(!muse_ui_volume_swiping());
-    assert(lv_indev_get_scroll_obj(s_indev) == s_tv);
     touch(x - dx, y, false);
     assert(saves == 2);
     lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
@@ -212,17 +204,15 @@ int main(int argc, char **argv)
     touch(x, y + 80, true);
     assert(muse_ui_volume_swiping() && preview_volume == 0);
     assert(!muse_settings_speaker_on() && speaker_saves == 1);
-    icon_is(LV_SYMBOL_MUTE);
     touch(x, y + 100, true);
     assert(!muse_settings_speaker_on() && speaker_saves == 1);
     touch(x, y + 100, false);
     assert(saved_volume == 0 && saves == 5 && speaker_saves == 1);
 
-    /* Raising volume after zero restores audio and the icon immediately. */
+    /* Raising volume after zero restores audio immediately. */
     touch(x, y, true);
     touch(x, y - 80, true);
     assert(preview_volume > 0 && muse_settings_speaker_on());
-    icon_is(LV_SYMBOL_VOLUME_MAX);
     assert(speaker_saves == 2);
     touch(x, y - 100, true);
     assert(speaker_saves == 2);
@@ -237,10 +227,21 @@ int main(int argc, char **argv)
     touch(x, y, true);
     touch(x, y + 80, true);
     assert(speaker_saves == 3);
-    /* Reversing away from zero in this same touch also restores the icon. */
+    /* Reversing away from zero in this same touch also restores audio. */
     touch(x, y - 80, true);
     assert(preview_volume > 0 && muse_settings_speaker_on() && speaker_saves == 4);
-    icon_is(LV_SYMBOL_VOLUME_MAX);
     touch(x, y - 80, false);
+
+    /* The status row only shows the one mute store (no speaker control): from
+     * a known volume, swipe to zero and the frame tick puts the mute glyph up. */
+    sim_services_set_speaker(true);
+    saved_volume = preview_volume = 5;
+    touch(x, y, true);
+    touch(x, y + 100, true);
+    touch(x, y + 100, false);
+    assert(saved_volume == 0 && !muse_settings_speaker_on());
+    update_chrome(1000.0f);
+    assert(!lv_obj_has_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN));
+    assert(!strcmp(lv_label_get_text(s_mute_icon), LV_SYMBOL_MUTE));
     return 0;
 }

@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The compact speaker control (muse_ui.c): a status-row icon on every touch
-panel instead of the floating circle — tap toggles the mute, a long press
-shows the volume; the big-circle layout math is gone, and the row's mute
-glyph is the control's own (no double mute icon)."""
+"""No desktop speaker/mute control (muse_ui.c): the status-row glyph and its
+tap/long-press handlers are gone, and so is the old floating circle's layout
+math. Mute is set only in Settings > Sound & voice (the one store,
+muse_settings speaker_on + volume); the status row merely shows it through
+s_mute_icon, and the privacy mic-off indicator stays."""
 
 import re
 import unittest
@@ -25,62 +26,46 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MUSE = ROOT / "components" / "muse"
 UI = (MUSE / "muse_ui.c").read_text()
+SETTINGS_UI = (MUSE / "muse_settings_ui.c").read_text()
 
 
-def func(name: str) -> str:
-    start = UI.index(f"static void {name}(")
-    end = UI.index("\n}\n", start)
-    return UI[start:end]
-
-
-class SpeakerIconTest(unittest.TestCase):
-    def test_built_in_the_status_row_compact(self) -> None:
-        build = func("build_speaker")
-        self.assertIn("lv_obj_t *status", build)
-        self.assertIn("make_label(status, FACE_FINE", build)   # a status-row glyph, not a 64 px circle
-        self.assertIn("LV_OBJ_FLAG_CLICKABLE", build)
-        self.assertIn("lv_obj_set_ext_click_area", build)
-        self.assertIn("LV_EVENT_SHORT_CLICKED", build)
-        self.assertIn("LV_EVENT_LONG_PRESSED", build)
-        # Called from the status row's build, on both product boards' path
-        # (touch, no rim keys, audio, not the v1.0 home).
-        call = UI.index("build_speaker(status);")
-        row = UI.rindex("s_status_row = status;", 0, call)
-        self.assertLess(row, call)
-        guard = UI[max(0, call - 200):call]
-        self.assertIn("muse_board->touch", guard)
-        self.assertIn("!muse_board->rim_controls", guard)
-        self.assertIn("!s_home", guard)
-
-    def test_tap_toggles_long_press_shows_volume(self) -> None:
-        ev = func("on_speaker_event")
-        tap = ev[ev.index("LV_EVENT_SHORT_CLICKED"):ev.index("LV_EVENT_LONG_PRESSED")]
-        self.assertIn("muse_settings_set_speaker_on(!on)", tap)
-        hold = ev[ev.index("LV_EVENT_LONG_PRESSED"):]
-        self.assertIn("muse_ui_show_volume_hint", hold)
-        self.assertNotIn("muse_settings_set_speaker_on", hold)
-
-    def test_mute_glyph_and_no_double_mute_icon(self) -> None:
-        show = func("show_speaker")
-        self.assertIn("LV_SYMBOL_MUTE", show)
-        self.assertIn("COLOR_DANGER", show)   # off stands out
-        # The top row's mute slot defers to the control where there is one.
-        self.assertIn('muted ? (s_speaker ? "" : LV_SYMBOL_MUTE)', UI)
+class SpeakerControlRemovedTest(unittest.TestCase):
+    def test_no_speaker_control_or_handlers(self) -> None:
+        for token in ("build_speaker", "on_speaker_event", "show_speaker",
+                      "SPEAKER_TOUCH_PX"):
+            self.assertNotIn(token, UI, token)
+        # The control's own handles are gone (not the settings store's
+        # muse_settings_speaker_on, which shares the "s_speaker" substring).
+        for ident in ("s_speaker", "s_speaker_icon", "s_shown_speaker"):
+            self.assertIsNone(re.search(r"(?<!\w)" + ident + r"(?!\w)", UI), ident)
 
     def test_big_circle_layout_math_is_gone(self) -> None:
         for token in ("SPEAKER_PX", "SPEAKER_GROW_PX", "SPEAKER_HOLD_MS",
                       "s_spk_x", "s_spk_y", "orient_speaker", "speaker_clear",
                       "read_top_under", "speaker_grow", "set_speaker_size"):
             self.assertNotIn(token, UI, token)
-        # No reply layout hides the status-row control anymore.
-        self.assertNotIn("lv_obj_set_flag(s_speaker, LV_OBJ_FLAG_HIDDEN, l != NULL)", UI)
 
-    def test_state_sync_keeps_settings_and_phone_in_step(self) -> None:
-        # The frame tick still re-reads the one settings store (settings, the
-        # phone and serial all write it) and shows/hides by pairing.
-        self.assertIn("bool speaker = muse_settings_speaker_on();", UI)
-        self.assertIn("if (s_speaker && (int)speaker != s_shown_speaker)", UI)
-        self.assertRegex(UI, r"bool spk = talks && muse_board->audio_init;")
+    def test_status_row_only_shows_the_mute(self) -> None:
+        # The row's mute slot reads the one predicate and is hidden when there
+        # is nothing to show; it is never a clickable control.
+        self.assertIn("muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume())", UI)
+        self.assertIn("muted ? LV_SYMBOL_MUTE", UI)
+        self.assertIn("lv_obj_set_flag(s_mute_icon, LV_OBJ_FLAG_HIDDEN, !mute[0])", UI)
+        # No event handler or clickable flag is attached to the mute slot.
+        self.assertNotIn("lv_obj_add_event_cb(s_mute_icon", UI)
+        self.assertNotIn("lv_obj_add_flag(s_mute_icon, LV_OBJ_FLAG_CLICKABLE", UI)
+
+    def test_mute_is_set_only_in_settings(self) -> None:
+        # The desktop face has no speaker tap/long-press handler; the Sound &
+        # voice switch owns the mute (the volume swipe reaching 0 also sets it).
+        self.assertNotIn("on_speaker_event", UI)
+        self.assertIn("switch_row(list, \"Speaker\", muse_settings_speaker_on(), on_speaker_sw)", SETTINGS_UI)
+
+    def test_privacy_mic_off_indicator_kept(self) -> None:
+        # The slashed-mic privacy indicator and its live-mirror sync stay.
+        self.assertIn("s_mic_off_icon = box;", UI)
+        self.assertIn("muse_settings_product_mic_off_live()", UI)
+        self.assertIn("lv_obj_set_flag(s_mic_off_icon, LV_OBJ_FLAG_HIDDEN, !off)", UI)
 
 
 if __name__ == "__main__":

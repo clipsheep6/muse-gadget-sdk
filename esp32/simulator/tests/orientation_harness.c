@@ -20,11 +20,10 @@
  * motion sensor's stable edge (Auto) or a fixed angle asks.
  *
  * TEST_CLASSIC_FACE builds it as the Wi-Fi image draws it, without the v1.0 home: at every turn, made on the face
- * by a tilt or in Settings by a fixed angle, each button hint sits beside its key, the speaker's swollen circle and
- * fingertip margin keep RIM_CLEAR px from both hints inside the ring, the read pages at every Text size keep clear
- * of the speaker, and the heard band hides exactly the hints it meets. Both builds: no turn while anything holds
- * the picture still (a call, a reply, a card or prompt asking for a tap or a code, Wi-Fi setup from a phone), and
- * the turn once it lets go.
+ * by a tilt or in Settings by a fixed angle, each button hint sits beside its key, the read pages at every Text
+ * size keep clear of the shown hints, and the heard band hides exactly the hints it meets. Both builds: no turn
+ * while anything holds the picture still (a call, a reply, a card or prompt asking for a tap or a code, Wi-Fi
+ * setup from a phone), and the turn once it lets go.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -183,22 +182,6 @@ static int labels_on_hints(lv_obj_t *o, lv_obj_t *const hints[2], unsigned q)
     return n;
 }
 
-/* The speaker's box grown by `by` px each way: by SPEAKER_TOUCH_PX, where a touch presses it (build_speaker). */
-static lv_area_t speaker_box(int by)
-{
-    lv_area_t a = coords(s_speaker);
-    return (lv_area_t){ a.x1 - by, a.y1 - by, a.x2 + by, a.y2 + by };
-}
-
-/* How far the speaker's circle, swollen as when it's held, keeps from box b (negative: inside it). */
-static float speaker_gap(lv_area_t b)
-{
-    lv_area_t a = coords(s_speaker);
-    float cx = (a.x1 + a.x2 + 1) / 2.0f, cy = (a.y1 + a.y2 + 1) / 2.0f;
-    float nx = cx < b.x1 ? b.x1 : cx > b.x2 + 1 ? b.x2 + 1 : cx, ny = cy < b.y1 ? b.y1 : cy > b.y2 + 1 ? b.y2 + 1 : cy;
-    return sqrtf((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy)) - (SPEAKER_PX + SPEAKER_GROW_PX) / 2.0f;
-}
-
 static void show_reply(bool heard)
 {
     sim_services_set_speaker(heard);
@@ -225,12 +208,10 @@ static void check_face(unsigned q, const char *how)
                 muse_state_asleep(), s_answer, (int)muse_state_mode(NULL));
         abort();
     }
-    assert(s_mic_icon && s_aux_icon && s_speaker);
-    assert(shown(s_speaker));
+    assert(s_mic_icon && s_aux_icon);
     lv_obj_t *const hints[2] = { s_mic_icon, s_aux_icon };
     static muse_xy_t upright[2];   /* each hint's centre upright, from the screen's: beside its key */
     lv_area_t box[2];
-    const lv_area_t reach = speaker_box(SPEAKER_TOUCH_PX), disc = speaker_box(0);
     for (int i = 0; i < 2; i++) {
         box[i] = coords(hints[i]);
         assert(shown(hints[i]));
@@ -241,40 +222,28 @@ static void check_face(unsigned q, const char *how)
         /* Still beside its key: where the key is on the glass, turned back into the picture. */
         muse_xy_t want = muse_inverse_vector(upright[i].x, upright[i].y, q);
         assert(abs(cx - want.x) <= 1 && abs(cy - want.y) <= 1);
-        /* The speaker drawn RIM_CLEAR px from it, and a touch on it never the speaker's. */
-        if (speaker_gap(box[i]) < RIM_CLEAR || !apart(reach, box[i], 0)) {
-            fprintf(stderr, "turn %u (%s): the speaker %.1f px from hint %d:", q, how, speaker_gap(box[i]), i);
-            say("speaker's touch", reach);
-            say("hint", box[i]);
-            fprintf(stderr, "\n");
-            abort();
-        }
     }
     /* No label's text on a hint. */
     if (labels_on_hints(lv_screen_active(), hints, q) + labels_on_hints(lv_layer_top(), hints, q)) {
         fprintf(stderr, "turn %u (%s): text on a hint\n", q, how);
         abort();
     }
-    /* The swollen circle inside the ring, or the screen. */
-    int dx = (disc.x1 + disc.x2 + 1) / 2 - s_w / 2, dy = (disc.y1 + disc.y2 + 1) / 2 - s_h / 2;
-    int r = (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
-    assert(muse_board->round ? sqrtf((float)(dx * dx + dy * dy)) + r <= s_ring_in
-                             : abs(dx) + r <= s_w / 2 && abs(dy) + r <= s_h / 2);
 
-    /* Read pages at every Text size: none under the speaker. */
+    /* Read pages at every Text size: none meets a shown hint. */
     const int size_was = muse_settings_text_size();
     for (int size = MUSE_TEXT_XSMALL; size <= MUSE_TEXT_XLARGE; size++) {
         muse_settings_set_text_size(size);
         show_reply(false);
         assert(s_read_size == size);
         lv_area_t page = coords(s_reply_lbl);
-        if (speaker_gap(page) < RIM_CLEAR) {
-            fprintf(stderr, "turn %u (%s): text size %d's read page %.1f px from the speaker:", q, how, size,
-                    speaker_gap(page));
-            say("page", page);
-            say("speaker", disc);
-            fprintf(stderr, "\n");
-            abort();
+        for (int i = 0; i < 2; i++) {
+            if (shown(hints[i]) && !apart(page, box[i], RIM_CLEAR)) {
+                fprintf(stderr, "turn %u (%s): text size %d's read page meets hint %d:", q, how, size, i);
+                say("page", page);
+                say("hint", box[i]);
+                fprintf(stderr, "\n");
+                abort();
+            }
         }
         end_reply();
     }
@@ -305,7 +274,7 @@ static void check_face(unsigned q, const char *how)
     for (int i = 0; i < 2; i++) {
         assert(shown(hints[i]));
     }
-    printf("turn %u (%s): speaker at (%d,%d), hints at (%d,%d) and (%d,%d)\n", q, how, dx, dy,
+    printf("turn %u (%s): hints at (%d,%d) and (%d,%d)\n", q, how,
            (box[0].x1 + box[0].x2 + 1) / 2 - s_w / 2, (box[0].y1 + box[0].y2 + 1) / 2 - s_h / 2,
            (box[1].x1 + box[1].x2 + 1) / 2 - s_w / 2, (box[1].y1 + box[1].y2 + 1) / 2 - s_h / 2);
 }
