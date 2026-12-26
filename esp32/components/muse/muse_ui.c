@@ -6018,6 +6018,19 @@ static void update_status(muse_mode_t mode, float now)
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         s_caption_shown = shown[0] != '\0';
 #endif
+#if CONFIG_MUSE_SETTINGS_PRODUCT
+        /* Round face: the fixed upward offset reserves an always-empty bottom
+         * band when idle, reading as top-heavy. Centre the avatar while the
+         * band has nothing to show; return to the reserved layout as soon as
+         * caption/reply/level needs the room (band geometry is built for it). */
+        if (muse_board->round && !s_long && !s_home && !muse_voice_in_call()) {
+            muse_mode_t md = muse_state_mode(NULL);
+            bool band_busy = shown[0] != '\0' ||
+                             md == MUSE_MODE_LISTENING || md == MUSE_MODE_SPEAKING ||
+                             md == MUSE_MODE_THINKING;
+            move_muse(s_canvas_px, band_busy ? s_big_y : 0);
+        }
+#endif
     }
 #if CONFIG_MUSE_SMALL_FULL_REPLY
     if (s_small && !s_long) {
